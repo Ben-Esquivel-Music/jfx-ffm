@@ -155,7 +155,8 @@ final class WinGlassChildJvm {
             if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 kill(process);
                 fail("child JVM '" + scenario + "' did not finish within " + timeoutSeconds + " s ("
-                        + loadedGlassOfKilled(output) + "); stderr:\n" + tail(stderr, 40));
+                        + loadedGlassOfKilled(output) + "); values: " + valuesOfKilled(output) + "\nstderr:\n"
+                        + tail(stderr, 40));
             }
             List<Path> errorFiles;
             try (Stream<Path> files = Files.list(errors)) {
@@ -215,6 +216,18 @@ final class WinGlassChildJvm {
             return loadedGlass(readValues(output));
         } catch (IOException | RuntimeException e) {
             return NO_LOADED_GLASS + " (its values file is unreadable: " + e + ")";
+        }
+    }
+
+    /**
+     * The values a killed child wrote to its values file - all of them when it was stuck after the scenario had
+     * returned, for instance in a thread's exit - or a note when the file is unreadable.
+     */
+    private static String valuesOfKilled(Path output) {
+        try {
+            return readValues(output).toString();
+        } catch (IOException | RuntimeException e) {
+            return "(unreadable: " + e + ")";
         }
     }
 

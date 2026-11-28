@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -27,6 +27,7 @@
 
 #include "BaseWnd.h"
 #include "GlassApplication.h"
+#include "glass_win_test.h"
 
 
 //NOTE: it's not thread-safe
@@ -34,10 +35,100 @@ unsigned int BaseWnd::sm_classNameCounter = 0;
 
 static LPCTSTR szBaseWndProp = TEXT("BaseWndProp");
 
+/*
+ * The class atoms of destroyed windows (BaseWnd::UnregisterRetiredClasses). The record runs under a window
+ * procedure, so a node is allocated with new (std::nothrow), outside the lock; an atom that gets no node stays
+ * unrecorded. s_classAtomLock guards only the list: it is never held across UnregisterClass or any other call
+ * out of this library, and never while the publication lock is held.
+ */
+namespace {
+
+struct ClassAtomNode {
+    ATOM atom;
+    ClassAtomNode *next;
+};
+
+SRWLOCK s_classAtomLock = SRWLOCK_INIT;
+ClassAtomNode *s_classAtomHead = NULL;
+
+void LinkClassAtom(ClassAtomNode *node)
+{
+    ::AcquireSRWLockExclusive(&s_classAtomLock);
+    node->next = s_classAtomHead;
+    s_classAtomHead = node;
+    ::ReleaseSRWLockExclusive(&s_classAtomLock);
+}
+
+bool RecordClassAtom(ATOM atom)
+{
+    if (atom == 0) {
+        return false;
+    }
+    ClassAtomNode *node = new (std::nothrow) ClassAtomNode;
+    if (node == NULL) {
+        return false;
+    }
+    node->atom = atom;
+    LinkClassAtom(node);
+    return true;
+}
+
+/* Unlinks the node of `atom` when it is in the list; the caller then owns it. */
+ClassAtomNode *ClaimClassAtom(ATOM atom)
+{
+    ClassAtomNode *found = NULL;
+    ::AcquireSRWLockExclusive(&s_classAtomLock);
+    for (ClassAtomNode **link = &s_classAtomHead; *link != NULL; link = &(*link)->next) {
+        if ((*link)->atom == atom) {
+            found = *link;
+            *link = found->next;
+            break;
+        }
+    }
+    ::ReleaseSRWLockExclusive(&s_classAtomLock);
+    return found;
+}
+
+ClassAtomNode *DetachClassAtoms()
+{
+    ::AcquireSRWLockExclusive(&s_classAtomLock);
+    ClassAtomNode *head = s_classAtomHead;
+    s_classAtomHead = NULL;
+    ::ReleaseSRWLockExclusive(&s_classAtomLock);
+    return head;
+}
+
+/*
+ * The action ~BaseWnd posts. A recorded atom is unregistered only while it is still in the list: once
+ * gwin_terminate_loop has unregistered it the value may name another class. It leaves the list only when
+ * UnregisterClass succeeds. An unrecorded atom is unregistered as it always was.
+ */
+void UnregisterPostedClass(ATOM atom, bool recorded)
+{
+    ClassAtomNode *node = NULL;
+    if (recorded) {
+        node = ClaimClassAtom(atom);
+        if (node == NULL) {
+            return;
+        }
+    }
+    if (!::UnregisterClass(MAKEINTATOM(atom), ::GetModuleHandle(NULL))) {
+        _tprintf_s(L"BaseWnd::UnregisterClass(%i) error: %u\n", (int)atom, ::GetLastError());
+        if (node != NULL) {
+            LinkClassAtom(node);
+        }
+        return;
+    }
+    delete node;
+}
+
+} // namespace
+
 BaseWnd::BaseWnd(HWND ancestor) :
     m_hWnd(NULL),
     m_ancestor(ancestor),
     m_wndClassAtom(0),
+    m_classAtomRecorded(false),
     m_isCommonDialogOwner(false),
     m_hCursor(NULL),
     m_messageCount(0),
@@ -50,24 +141,38 @@ BaseWnd::~BaseWnd()
 {
     if (m_wndClassAtom)
     {
-        // This is called from WM_NCDESTROY, and ::UnregisterClass() will fail.
+        // This is called from WM_NCDESTROY, where ::UnregisterClass() will fail,
+        // or later, when the outermost message on the window returns.
         // Schedule the operation for later time when the HWND is dead and
         // the window class is really free already.
         ENTER_MAIN_THREAD()
         {
-            if (!::UnregisterClass(reinterpret_cast<LPCTSTR>(wndClassAtom),
-                        ::GetModuleHandle(NULL)))
-            {
-                _tprintf_s(L"BaseWnd::UnregisterClass(%i) error: %u\n",
-                        (int)wndClassAtom, ::GetLastError());
-            }
+            UnregisterPostedClass(wndClassAtom, recorded);
         }
         ATOM wndClassAtom;
+        bool recorded;
         LEAVE_MAIN_THREAD_LATER;
 
         ARG(wndClassAtom) = m_wndClassAtom;
+        ARG(recorded) = m_classAtomRecorded;
 
         PERFORM_LATER();
+    }
+}
+
+/*static*/
+void BaseWnd::UnregisterRetiredClasses()
+{
+    HINSTANCE hInst = ::GetModuleHandle(NULL);
+    ClassAtomNode *node = DetachClassAtoms();
+    while (node != NULL) {
+        ClassAtomNode *next = node->next;
+        if (::UnregisterClass(MAKEINTATOM(node->atom), hInst)) {
+            delete node;
+        } else {
+            LinkClassAtom(node);
+        }
+        node = next;
     }
 }
 
@@ -108,6 +213,7 @@ HWND BaseWnd::Create(HWND hParent, int x, int y, int width, int height,
     if (!m_wndClassAtom) {
         _tprintf_s(L"BaseWnd::RegisterClassEx(%s) error: %u\n", szClassName, ::GetLastError());
     } else {
+        GwinTestRecordClassName(szClassName);
         if (lpWindowName == NULL) {
             lpWindowName = TEXT("");
         }
@@ -163,6 +269,11 @@ LRESULT CALLBACK BaseWnd::StaticWindowProc(HWND hWnd, UINT msg, WPARAM wParam, L
     if (pThis != NULL) {
         pThis->BeginMessageProcessing(msg);
         LRESULT result = pThis->WindowProc(msg, wParam, lParam);
+        if (msg == WM_NCDESTROY) {
+            // Here, not in ~BaseWnd: a window destroyed inside one of its own messages is deleted only when that
+            // message returns, which can be after gwin_terminate_loop has unregistered the recorded classes.
+            pThis->m_classAtomRecorded = RecordClassAtom(pThis->m_wndClassAtom);
+        }
         if (pThis->EndMessageProcessing()) {
             ::RemoveProp(hWnd, szBaseWndProp);
             delete pThis;

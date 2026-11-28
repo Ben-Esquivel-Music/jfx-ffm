@@ -36,15 +36,21 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * The release {@code glass.dll} carries no test hook (US-068). The javafx.graphics native build writes two builds of
@@ -60,8 +66,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * this JVM, which loaded the test build: every one of those names resolves there, so the lookup in the child would
  * have found them.
  * <p>
+ * A second child on the release build ends a toolkit thread without {@code gwin_terminate_loop} while a
+ * {@code gwin_invoke_and_wait} from another thread is queued for it, with production exports only: the release
+ * build's {@code DllMain} must retire the thread's publication and release the call, as the thread-end tests of the
+ * test build prove for that build.
+ * <p>
  * Nothing is skipped: on Windows the release {@code glass.dll} must exist, because this module builds it, and a
- * missing one fails. {@code -Dwin.glass.releaseLibraryDir=<dir>} ({@link #RELEASE_DIR_PROPERTY}) points the child at
+ * missing one fails. {@code -Dwin.glass.releaseLibraryDir=<dir>} ({@link #RELEASE_DIR_PROPERTY}) points the children at
  * another directory; pointed at {@code target/native/test-bin} the release test has to fail, which is how it is shown
  * to be able to.
  */
@@ -88,9 +99,9 @@ public class WinReleaseGlassLibraryTest {
             Pattern.compile("GLASS_WIN_EXPORT\\s[^;(]*?\\b(gwin_test_\\w+)\\s*\\(");
 
     /**
-     * The hooks the shim binds besides its seventeen {@link WinGlassNativeShim#TOOLKIT_HOOK_NAMES}, in the header's
-     * order: with those, the 26 the header declared when US-068 took them out of the release build. The header may
-     * declare more; it may not declare fewer, or the parse below has stopped finding them.
+     * The hooks the shim binds besides its twenty-eight {@link WinGlassNativeShim#TOOLKIT_HOOK_NAMES}, in the
+     * header's order: with those, the 37 the header declares, 26 of them since ABI 7 took them out of the release
+     * build. The header may declare more; it may not declare fewer, or the parse below has stopped finding them.
      */
     private static final List<String> TABLE_HOOK_NAMES = List.of("gwin_test_fire_callback",
             "gwin_test_fire_window_callback", "gwin_test_fire_screen_callback", "gwin_test_fire_clipboard_callback",
@@ -99,7 +110,10 @@ public class WinReleaseGlassLibraryTest {
 
     private static final String GLASS_FILE = System.mapLibraryName("glass");
 
-    /** The one child of this class, launched by whichever test needs it first. */
+    /** How long the thread-end child waits for any one step that should happen. */
+    private static final int WAIT_MILLIS = 8_000;
+
+    /** The child of the release library's tests, launched by whichever of those needs it first. */
     private static WinGlassChildJvm.Run releaseRun;
 
     @Test
@@ -107,7 +121,7 @@ public class WinReleaseGlassLibraryTest {
         List<String> declared = declaredHooks();
         List<String> known = new ArrayList<>(TABLE_HOOK_NAMES);
         known.addAll(WinGlassNativeShim.TOOLKIT_HOOK_NAMES);
-        assertEquals(26, known.size());
+        assertEquals(37, known.size());
         List<String> undeclared = known.stream().filter(name -> !declared.contains(name)).toList();
         assertEquals(List.of(), undeclared, "hooks the shim binds that " + HEADER + " no longer declares as"
                 + " GLASS_WIN_EXPORT (declared: " + declared + ")");
@@ -175,6 +189,108 @@ public class WinReleaseGlassLibraryTest {
                 .filter(name -> WinGlassNativeShim.resolves("glass!" + name)).collect(Collectors.joining(",")));
         out.put("bound.hooks", WinGlassNativeShim.boundSymbols().stream()
                 .filter(symbol -> symbol.startsWith("glass!gwin_test_")).collect(Collectors.joining(",")));
+    }
+
+    /**
+     * The release build retires a toolkit thread that ends without {@code gwin_terminate_loop}, as the test build's
+     * thread-end tests prove it for the test build: a {@code gwin_invoke_and_wait} queued from another thread before
+     * the toolkit thread ended returns {@code GWIN_ERR_NO_TOOLKIT}, its runnable not run. With no hook in this build
+     * the child proves the call queued with a system call that does not depend on the library -
+     * {@code GetQueueStatus} on the toolkit thread sees the sent message waiting - and bounds the wait for its
+     * return: a call that is never released fails the bound.
+     */
+    @Test
+    @Timeout(120)
+    public void theReleaseBuildReleasesACallQueuedBeforeTheToolkitThreadEnded() throws IOException {
+        Path releaseGlass = releaseDirectory().resolve(GLASS_FILE);
+        assertTrue(Files.isRegularFile(releaseGlass), "no release glass.dll at " + releaseGlass + ": the"
+                + " javafx.graphics native build writes it there, so a missing one is a broken build");
+        WinGlassChildJvm.Run run = WinGlassChildJvm.launch(WinReleaseGlassLibraryTest.class, "releaseThreadEnd",
+                "releaseThreadEnd", List.of("-Djava.library.path=" + releaseDirectory()),
+                WinGlassChildJvm.CHILD_SECONDS);
+        System.out.println("release glass.dll, thread end: " + run.describe());
+        assertEquals(List.of(), run.errorFiles(), "the child left a fatal error log: " + run.describe());
+        assertEquals(releaseDirectory().toString(), run.value("library.path"),
+                "the child's java.library.path is not the release directory alone: " + run.describe());
+        String loaded = run.value(WinGlassChild.LOADED_GLASS_PATH);
+        assertTrue(Files.isSameFile(Path.of(loaded), releaseGlass),
+                "the child loaded " + loaded + ", not " + releaseGlass + ": " + run.describe());
+        assertEquals("true", run.value("a.created"), run.describe());
+        assertNotEquals("0x0", run.value("toolkit.hwnd"), "gwin_app_create made no toolkit window: "
+                + run.describe());
+        assertEquals("true", run.value("b.calling"), run.describe());
+        if (!"true".equals(run.value("a.sawPendingSend"))) {
+            fail("INVALID RUN, not a pass: B's gwin_invoke_and_wait was never seen queued in the toolkit thread's"
+                    + " message queue (GetQueueStatus) before the toolkit thread was released to end, so the run"
+                    + " tested nothing: " + run.describe());
+        }
+        if (!"true".equals(run.value("b.blockedAtRelease"))) {
+            fail("INVALID RUN, not a pass: B's gwin_invoke_and_wait had already returned when the toolkit thread was"
+                    + " released to end, so the run tested nothing: " + run.describe());
+        }
+        assertEquals("true", run.value("a.ended"), run.describe());
+        assertEquals("true", run.value("b.returned"), "a gwin_invoke_and_wait queued before the toolkit thread ended"
+                + " did not return within " + WAIT_MILLIS + " ms of its end: the release glass.dll did not retire the"
+                + " ended toolkit thread: " + run.describe());
+        assertEquals(Integer.toString(WinGlassNativeShim.constant("GWIN_ERR_NO_TOOLKIT")), run.value("b.status"),
+                run.describe());
+        assertEquals("false", run.value("runnable.ran"),
+                "the queued runnable ran although its toolkit thread ended: " + run.describe());
+        assertEquals(0, run.exitCode(), run.describe());
+    }
+
+    /**
+     * Runs in {@link WinGlassChild}, with {@code java.library.path} set to the release directory alone, so only the
+     * production exports exist. A creates the toolkit, polls its queue status until B's call waits in it and then
+     * waits on a latch, retrieving no message at all, so B's call stays queued until A ends. Both are daemons: a B
+     * that is never released cannot hold the child.
+     */
+    static void releaseThreadEnd(Map<String, String> out) {
+        out.put("library.path", System.getProperty("java.library.path"));
+        CountDownLatch created = new CountDownLatch(1);
+        CountDownLatch queued = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicLong hwnd = new AtomicLong();
+        Thread a = WinNativeToolkit.startThread("A", () -> {
+            hwnd.set(WinGlassNativeShim.toolkitCreate());
+            created.countDown();
+            if (hwnd.get() != 0) {
+                out.put("a.sawPendingSend", Boolean.toString(
+                        WinGlassChild.waitFor(WAIT_MILLIS, WinGlassNativeShim::sentMessagePending)));
+                queued.countDown();
+            }
+            WinNativeToolkit.await(release, WinNativeToolkit.KEEP_ALIVE_MILLIS);
+        });
+        out.put("a.created", Boolean.toString(WinNativeToolkit.await(created, WAIT_MILLIS)));
+        out.put("toolkit.hwnd", WinNativeToolkit.hex(hwnd.get()));
+        if (hwnd.get() == 0) {
+            release.countDown();
+            return;
+        }
+        AtomicBoolean ran = new AtomicBoolean();
+        AtomicBoolean bReturned = new AtomicBoolean();
+        CountDownLatch calling = new CountDownLatch(1);
+        CountDownLatch bDone = new CountDownLatch(1);
+        WinNativeToolkit.startThread("B", () -> {
+            calling.countDown();
+            int status = WinGlassNativeShim.toolkitInvokeAndWait(() -> {
+                System.err.println("the queued gwin_invoke_and_wait runnable runs on " + Thread.currentThread());
+                ran.set(true);
+            });
+            out.put("b.status", Integer.toString(status));
+            bReturned.set(true);
+            bDone.countDown();
+        });
+        out.put("b.calling", Boolean.toString(WinNativeToolkit.await(calling, WAIT_MILLIS)));
+        if (!WinNativeToolkit.await(queued, 2 * WAIT_MILLIS)) {
+            // Without A's report the run proves nothing, so A is not released: the parent fails the run as invalid.
+            return;
+        }
+        out.put("b.blockedAtRelease", Boolean.toString(!bReturned.get()));
+        release.countDown();
+        out.put("a.ended", Boolean.toString(WinNativeToolkit.join(a, WAIT_MILLIS)));
+        out.put("b.returned", Boolean.toString(WinNativeToolkit.await(bDone, WAIT_MILLIS)));
+        out.put("runnable.ran", Boolean.toString(ran.get()));
     }
 
     /**

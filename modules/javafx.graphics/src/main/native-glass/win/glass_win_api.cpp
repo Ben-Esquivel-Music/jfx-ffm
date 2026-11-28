@@ -85,6 +85,7 @@
 
 #include "common.h"
 
+#include <delayimp.h>
 #include <stddef.h>
 // Declarations and enums only, no #pragma comment(lib): read for the MDT_* / PROCESS_* pins below.
 // Nothing in this library calls shcore.
@@ -519,8 +520,9 @@ int32_t gwin_key_windows_to_java(int32_t vk)
  * ---- Application (glass_win_api.h) ----
  *
  * The statements below are the former JNI bodies of WinApplication._runLoop, _terminateLoop,
- * _invokeAndWait and _submitForLaterInvocation (GlassApplication.cpp) moved, not rewritten. The
- * two nested-loop entry points forward to GlassApplication, which owns sm_shouldLeaveNestedLoop.
+ * _invokeAndWait and _submitForLaterInvocation (GlassApplication.cpp) moved, not rewritten; gwin_terminate_loop
+ * then also unregisters the window classes. The two nested-loop entry points forward to GlassApplication, which
+ * owns sm_shouldLeaveNestedLoop.
  */
 int32_t gwin_sizeof_app_callbacks(void)
 {
@@ -546,6 +548,18 @@ int32_t gwin_app_set_callbacks(const GwinAppCallbacks* cb, void* user)
 void* gwin_app_create(void)
 {
     try {
+        // user32 is a delay-load import: a thunk's first call goes through the delay-load helper, whose
+        // LoadLibrary and GetProcAddress calls can wait for the loader lock, which no holder of the publication
+        // lock may wait for (GlassApplication.h, sm_publicationLock). So every user32 import is bound here,
+        // before the WM_CREATE arm publishes a window that admits a guarded caller.
+        // The name is the delay-load descriptor's as dumpbin /imports spells it; another one answers a failure
+        // HRESULT. Precondition: every user32 delay import of glass.dll exists on every supported Windows (the
+        // newest are Windows 7 APIs), since a missing one raises an SEH exception that catch (...) does not
+        // stop; a new user32 import must revisit this call.
+        if (__HrLoadAllImportsForDll("USER32.dll") == S_OK) {
+            GwinTestCount(GWIN_TEST_COUNTER_USER32_RESOLVED);
+        }
+
         GlassApplication *pApp = new GlassApplication();
 
         HWND hWnd = GlassApplication::GetToolkitHWND();
@@ -594,6 +608,12 @@ void gwin_terminate_loop(void)
     HWND hWnd = GlassApplication::GetToolkitHWND();
     if (::IsWindow(hWnd)) {
         ::DestroyWindow(hWnd);
+    }
+    // DestroyWindow may have deleted the toolkit object, so only the publication is read again. When the
+    // WM_NCDESTROY arm retired the window read above, every Glass window destroyed so far, this one included, has
+    // recorded its class atom at its own WM_NCDESTROY.
+    if (hWnd != NULL && GlassApplication::GetToolkitHWND() != hWnd) {
+        BaseWnd::UnregisterRetiredClasses();
     }
 }
 

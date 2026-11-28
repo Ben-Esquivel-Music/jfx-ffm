@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -73,6 +73,15 @@ public:
     // deleted.
     bool EndMessageProcessing();
 
+    /*
+     * gwin_terminate_loop's step once the toolkit window is retired: unregisters the class of every window
+     * destroyed so far. StaticWindowProc records a window's class atom at its WM_NCDESTROY in a list with its
+     * own lock, held around each list operation only; the whole list is detached under it, UnregisterClass runs
+     * outside it, and an atom whose UnregisterClass fails is linked back. Any thread; never with the publication
+     * lock held.
+     */
+    static void UnregisterRetiredClasses();
+
 private:
     HWND m_hWnd;
     static LRESULT CALLBACK StaticWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -82,6 +91,7 @@ private:
     HWND m_ancestor;  // either owner or parent. a window can't have both at once anyway
 
     ATOM m_wndClassAtom;
+    bool m_classAtomRecorded;   // StaticWindowProc put m_wndClassAtom in the list of UnregisterRetiredClasses
     bool m_isCommonDialogOwner;
     HCURSOR m_hCursor;
 
