@@ -570,7 +570,8 @@ public class WinToolkitThreadEndNativeTest {
 
     /**
      * Runs in {@link WinGlassChild}. The toolkit thread writes the values file itself, then calls
-     * {@code System.exit}: the harness writes it only when the scenario returns, which a working exit prevents.
+     * {@code System.exit}: {@code WinGlassChild.main} writes it only when the scenario returns, which a working exit
+     * prevents.
      */
     static void exitOnToolkitThread(Map<String, String> out) {
         Path values = Path.of(System.getProperty(EXIT_VALUES_PROPERTY));
@@ -579,7 +580,7 @@ public class WinToolkitThreadEndNativeTest {
             if (WinNativeToolkit.await(exit, KEEP_ALIVE_MILLIS)) {
                 out.put("exit.calledAtMillis", Long.toString(System.currentTimeMillis()));
                 try {
-                    WinGlassChild.write(values, out);
+                    WinGlassChild.writeFinal(values, out);
                 } catch (IOException e) {
                     e.printStackTrace();
                 }

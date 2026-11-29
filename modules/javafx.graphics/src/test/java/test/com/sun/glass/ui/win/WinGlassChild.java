@@ -72,8 +72,8 @@ import java.util.function.BooleanSupplier;
  * The {@code glass.dll} this JVM loaded, wherever the scenario loaded it from, is recorded as
  * {@link #LOADED_GLASS_PATH} and {@link #LOADED_GLASS_SHA256}: a daemon thread asks {@code GetModuleHandleW} every
  * {@value #LOADED_GLASS_POLL_MILLIS} ms, records the module's file and its sha256 once it is loaded and writes the
- * values file then, so that a child its parent kills later still names the build it ran; {@code main} records it
- * after the scenario if that thread had not. A JVM that never loaded it records neither key.
+ * values file then, so that a child its parent kills later still names the build it ran; the final write,
+ * {@link #writeFinal}, records it if that thread had not. A JVM that never loaded it records neither key.
  */
 public final class WinGlassChild {
 
@@ -129,7 +129,6 @@ public final class WinGlassChild {
         } finally {
             stopWatching = true;
             WinNativeToolkit.join(watcher, 5_000);
-            recordLoadedGlass(values);
             if (!UNCAUGHT.isEmpty()) {
                 List<String> kept = List.copyOf(UNCAUGHT);
                 values.put("child.uncaught", kept.size() + " uncaught: "
@@ -137,10 +136,7 @@ public final class WinGlassChild {
                 status = 2;
             }
             try {
-                synchronized (WRITE_LOCK) {
-                    finalWritten = true;
-                    write(output, values);
-                }
+                writeFinal(output, values);
             } catch (IOException e) {
                 e.printStackTrace();
                 status = 3;
@@ -163,20 +159,20 @@ public final class WinGlassChild {
 
     /**
      * Starts the daemon thread that records the loaded {@code glass.dll} into {@code values} as soon as it is loaded
-     * and then writes {@code values} to {@code output}, unless {@code main} has written them already.
+     * and then writes {@code values} to {@code output}, unless {@link #writeFinal} has written them already.
      */
     private static Thread watchLoadedGlass(Map<String, String> values, Path output) {
         Thread watcher = new Thread(() -> {
             while (!stopWatching) {
                 if (recordLoadedGlass(values)) {
-                    synchronized (WRITE_LOCK) {
-                        if (!finalWritten) {
-                            try {
+                    try {
+                        synchronized (WRITE_LOCK) {
+                            if (!finalWritten) {
                                 write(output, values);
-                            } catch (IOException e) {
-                                e.printStackTrace();
                             }
                         }
+                    } catch (IOException e) {
+                        e.printStackTrace();
                     }
                     return;
                 }
@@ -253,7 +249,22 @@ public final class WinGlassChild {
         return true;
     }
 
-    static void write(Path output, Map<String, String> values) throws IOException {
+    /**
+     * A final write of the values file: records the loaded {@code glass.dll} unless the watching thread has, then
+     * writes {@code values} to {@code output}; the watching thread writes nothing after it. {@code main} calls it once
+     * the scenario has returned. A scenario that ends the JVM itself, with {@code System.exit} for instance, calls it
+     * before that, as {@code main} never gets to write then. This method waits for a write the watching thread has
+     * begun, whose older copy of {@code values} would otherwise land last.
+     */
+    static void writeFinal(Path output, Map<String, String> values) throws IOException {
+        recordLoadedGlass(values);
+        synchronized (WRITE_LOCK) {
+            finalWritten = true;
+            write(output, values);
+        }
+    }
+
+    private static void write(Path output, Map<String, String> values) throws IOException {
         StringWriter text = new StringWriter();
         Map<String, String> copy;
         synchronized (values) {
