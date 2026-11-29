@@ -493,10 +493,8 @@ public class WinToolkitThreadEndNativeTest {
         String status = run.value("poster.status");
         assertTrue(status.equals("0") || status.equals(noToolkit),
                 "the parked post neither went to the toolkit window nor was refused: " + run.describe());
-        long posts = Long.parseLong(run.value("afterEnd.post"));
-        long preferencePosts = Long.parseLong(run.value("afterEnd.preferencePost"));
-        assertEquals(1, posts - preferencePosts, "the parked poster did not reach its PostMessage (posts apart from"
-                + " the preference sinks'), so the stale count proves nothing: " + run.describe());
+        assertEquals("1", run.value("afterEnd.nonPreferencePost"), "the parked poster did not reach its PostMessage"
+                + " (posts apart from the preference sinks'), so the stale count proves nothing: " + run.describe());
         assertEquals("0", run.value("afterEnd.stale"),
                 "a post went to a window that was no longer the published toolkit window: " + run.describe());
         assertEquals("1", run.value("toolkit.ended"), run.describe());
@@ -537,6 +535,7 @@ public class WinToolkitThreadEndNativeTest {
         out.put("toolkit.ended", Integer.toString(WinGlassNativeShim.threadWait(toolkit.handle(), WAIT_MILLIS)));
         out.put("afterEnd.post", counter(WinGlassNativeShim.COUNTER_POST));
         out.put("afterEnd.preferencePost", counter(WinGlassNativeShim.COUNTER_PREFS_POST));
+        out.put("afterEnd.nonPreferencePost", counter(WinGlassNativeShim.COUNTER_NON_PREFS_POST));
         out.put("afterEnd.stale", counter(WinGlassNativeShim.COUNTER_STALE));
         out.put("afterEnd.published", published());
         out.put("afterEnd.dllMainRetire", counter(WinGlassNativeShim.COUNTER_DLLMAIN_RETIRE));

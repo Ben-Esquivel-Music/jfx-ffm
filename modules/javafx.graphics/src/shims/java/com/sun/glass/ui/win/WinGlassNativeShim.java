@@ -4665,9 +4665,10 @@ public final class WinGlassNativeShim {
     public static final int COUNTER_PREFS_WAKE_TIMER = 12;
     public static final int COUNTER_DLLMAIN_RETIRE = 13;
     public static final int COUNTER_USER32_RESOLVED = 14;
+    public static final int COUNTER_NON_PREFS_POST = 15;
 
     /** {@code GWIN_TEST_COUNTER_COUNT}: how many counters there are, the first index the library does not know. */
-    public static final int COUNTER_COUNT = 15;
+    public static final int COUNTER_COUNT = 16;
 
     /** {@code enum GwinTestGate}: the gate whose holder {@link #goAndRelease} releases. */
     public static final int GATE_PARK = 0;

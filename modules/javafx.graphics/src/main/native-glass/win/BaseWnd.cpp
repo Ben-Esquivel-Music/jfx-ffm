@@ -37,9 +37,19 @@ static LPCTSTR szBaseWndProp = TEXT("BaseWndProp");
 
 /*
  * The class atoms of destroyed windows (BaseWnd::UnregisterRetiredClasses). The record runs under a window
- * procedure, so a node is allocated with new (std::nothrow), outside the lock; an atom that gets no node stays
- * unrecorded. s_classAtomLock guards only the list: it is never held across UnregisterClass or any other call
- * out of this library, and never while the publication lock is held.
+ * procedure, so a node is allocated with new (std::nothrow), outside both locks; an atom that gets no node stays
+ * unrecorded.
+ * s_classAtomLock guards only the list and is held around one list operation. The record at WM_NCDESTROY takes only
+ * this lock, so it never waits for an unregister.
+ * s_classDrainLock, exclusive, is held by whoever takes recorded nodes out of the list to unregister them - the drain
+ * and the action ~BaseWnd posts - until each is deleted or linked back. A recorded node is outside the list only
+ * while its taker holds it, so a holder sees every atom that is recorded and not yet unregistered. Order:
+ * s_classDrainLock, then s_classAtomLock. Under it run only the list operations, UnregisterClass, GetLastError and
+ * delete: nothing prints, allocates or waits on a test gate. UnregisterClass fails while a window of the class exists,
+ * and its page names no message or callback (learn.microsoft.com, "UnregisterClassW function (winuser.h)"); a message
+ * from another thread is delivered only in message retrieval code ("SendMessageW function"), which it is not. So
+ * neither holder can run inside the other on one thread, and the lock need not be recursive. Neither lock is taken with
+ * the publication lock held or from DllMain.
  */
 namespace {
 
@@ -49,6 +59,7 @@ struct ClassAtomNode {
 };
 
 SRWLOCK s_classAtomLock = SRWLOCK_INIT;
+SRWLOCK s_classDrainLock = SRWLOCK_INIT;
 ClassAtomNode *s_classAtomHead = NULL;
 
 void LinkClassAtom(ClassAtomNode *node)
@@ -100,26 +111,35 @@ ClassAtomNode *DetachClassAtoms()
 
 /*
  * The action ~BaseWnd posts. A recorded atom is unregistered only while it is still in the list: once
- * gwin_terminate_loop has unregistered it the value may name another class. It leaves the list only when
- * UnregisterClass succeeds. An unrecorded atom is unregistered as it always was.
+ * gwin_terminate_loop has unregistered it the value may name another class, and under the drain lock an atom missing
+ * from the list is one that was unregistered. It leaves the list only when UnregisterClass succeeds. An unrecorded
+ * atom is in no list and is unregistered as it always was, with no lock.
  */
 void UnregisterPostedClass(ATOM atom, bool recorded)
 {
-    ClassAtomNode *node = NULL;
+    HINSTANCE hInst = ::GetModuleHandle(NULL);
+    bool failed = false;
+    DWORD error = 0;
     if (recorded) {
-        node = ClaimClassAtom(atom);
-        if (node == NULL) {
-            return;
-        }
-    }
-    if (!::UnregisterClass(MAKEINTATOM(atom), ::GetModuleHandle(NULL))) {
-        _tprintf_s(L"BaseWnd::UnregisterClass(%i) error: %u\n", (int)atom, ::GetLastError());
+        ::AcquireSRWLockExclusive(&s_classDrainLock);
+        ClassAtomNode *node = ClaimClassAtom(atom);
         if (node != NULL) {
-            LinkClassAtom(node);
+            if (::UnregisterClass(MAKEINTATOM(atom), hInst)) {
+                delete node;
+            } else {
+                failed = true;
+                error = ::GetLastError();
+                LinkClassAtom(node);
+            }
         }
-        return;
+        ::ReleaseSRWLockExclusive(&s_classDrainLock);
+    } else if (!::UnregisterClass(MAKEINTATOM(atom), hInst)) {
+        failed = true;
+        error = ::GetLastError();
     }
-    delete node;
+    if (failed) {
+        _tprintf_s(L"BaseWnd::UnregisterClass(%i) error: %u\n", (int)atom, error);
+    }
 }
 
 } // namespace
@@ -164,6 +184,7 @@ BaseWnd::~BaseWnd()
 void BaseWnd::UnregisterRetiredClasses()
 {
     HINSTANCE hInst = ::GetModuleHandle(NULL);
+    ::AcquireSRWLockExclusive(&s_classDrainLock);
     ClassAtomNode *node = DetachClassAtoms();
     while (node != NULL) {
         ClassAtomNode *next = node->next;
@@ -174,6 +195,7 @@ void BaseWnd::UnregisterRetiredClasses()
         }
         node = next;
     }
+    ::ReleaseSRWLockExclusive(&s_classDrainLock);
 }
 
 /*static*/

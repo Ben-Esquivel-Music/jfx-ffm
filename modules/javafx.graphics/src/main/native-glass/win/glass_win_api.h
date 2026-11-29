@@ -782,7 +782,9 @@ GLASS_WIN_EXPORT void gwin_run_loop(int64_t launchable_id);
  * gwin_invoke_and_wait is refused, also one made by the runnable that called this after it returns.
  * Then, when DestroyWindow answers nonzero - this call destroyed the window read - it unregisters the window
  * class of every Glass window destroyed so far, the toolkit window's included: BaseWnd records a window's
- * class atom at its WM_NCDESTROY, and an atom whose UnregisterClass fails stays recorded. After DestroyWindow
+ * class atom at its WM_NCDESTROY, and an atom whose UnregisterClass fails stays recorded. That step waits while
+ * another thread unregisters recorded atoms (the drain lock of BaseWnd.cpp), so it also retries an atom that
+ * thread failed to unregister. After DestroyWindow
  * it reads neither a toolkit object, which may be deleted, nor the publication, under which a toolkit created
  * since on another thread may stand with the same HWND value. A call that destroyed nothing (another thread, a
  * second call) unregisters nothing. Not covered, their classes stay registered: a Glass window
@@ -3145,10 +3147,14 @@ enum GwinTestCounter {
                                                 * compare found to be the published toolkit thread: counted on
                                                 * the ending thread, before GlassApplication::RetirePublication
                                                 * takes the publication lock and compares again */
-    GWIN_TEST_COUNTER_USER32_RESOLVED = 14     /* gwin_app_create calls whose __HrLoadAllImportsForDll of the
+    GWIN_TEST_COUNTER_USER32_RESOLVED = 14,    /* gwin_app_create calls whose __HrLoadAllImportsForDll of the
                                                 * "USER32.dll" delay-load descriptor answered S_OK */
+    GWIN_TEST_COUNTER_NON_PREFS_POST = 15      /* PostMessage calls aimed at the toolkit window whose message is not
+                                                * WM_PREFERENCES_CHANGED, counted just before the call: what
+                                                * counter 0 counts minus what counter 6 counts, as one value that
+                                                * one read gives */
 };
-#define GWIN_TEST_COUNTER_COUNT 15
+#define GWIN_TEST_COUNTER_COUNT 16
 
 #ifdef GLASS_WIN_TEST_HOOKS
 /*

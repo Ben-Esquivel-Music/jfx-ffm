@@ -70,6 +70,9 @@ import static test.com.sun.glass.ui.win.WinNativeToolkit.hex;
  * One more test takes the ordinary path, a window closed while the toolkit runs: the pump dispatches its destructor's
  * action, which unregisters the window's class while the toolkit window's stays registered until
  * {@code gwin_terminate_loop}.
+ * <p>
+ * Every count of posts leaves out the preference sinks' posts, which a WinRT event can add at any time. The last test
+ * puts one inside its counted close, by invoking a preference sink on the toolkit thread just before it.
  */
 @EnabledOnOs(OS.WINDOWS)
 public class WinToolkitClassUnregisterNativeTest {
@@ -253,8 +256,12 @@ public class WinToolkitClassUnregisterNativeTest {
         assertEquals("0", run.value("close.post"), run.describe());
         assertEquals("true", run.value("close.ran"), run.describe());
         assertEquals("true", run.value("close.result"), run.describe());
-        assertEquals("1", run.value("close.postDelta"),
-                "the closed window's destructor did not post its unregistering action: " + run.describe());
+        assertEquals("0", run.value("sink.status"),
+                "no AutoHideScrollBarsChanged delegate was kept, or it failed: " + run.describe());
+        assertTrue(Long.parseLong(run.value("close.preferencePostDelta")) >= 1,
+                "the sink invoked just before the close posted nothing: " + run.describe());
+        assertEquals("1", run.value("close.postDelta"), "the closed window's destructor did not post its"
+                + " unregistering action, or the sink's preference post was counted with it: " + run.describe());
         assertEquals("1", run.value("close.allocDelta"), run.describe());
         assertEquals("0", run.value("close.freeDelta"), run.describe());
         assertEquals("0", run.value("pumped.post"), run.describe());
@@ -276,9 +283,13 @@ public class WinToolkitClassUnregisterNativeTest {
     /**
      * Runs in {@link WinGlassChild}. Three runnables in turn: one creates the window, one closes it - its destructor
      * posts the unregistering action to the toolkit window - and one, posted only after the destructor has posted
-     * that action and so dispatched after it, reads the class log, then calls {@code gwin_terminate_loop}.
+     * that action and so dispatched after it, reads the class log, then calls {@code gwin_terminate_loop}. Just
+     * before the close the closing runnable invokes the {@code AutoHideScrollBarsChanged} sink, so that the counted
+     * interval holds a preference post the post counts must leave out. No preferences table is installed, so the
+     * pump hands the {@code WM_PREFERENCES_CHANGED} it dispatches to no upcall.
      */
     static void closedWhileTheToolkitRuns(Map<String, String> out) {
+        WinGlassNativeShim.prefsCapture(true);
         WinGlassNativeShim.observe(true);
         WinNativeToolkit toolkit = WinNativeToolkit.start();
         long window = createWindow(out, toolkit);
@@ -289,6 +300,8 @@ public class WinToolkitClassUnregisterNativeTest {
             CountDownLatch closed = new CountDownLatch(1);
             out.put("close.post", Integer.toString(toolkit.invokeLater(() -> {
                 long[] before = counters();
+                out.put("sink.status",
+                        Integer.toString(WinGlassNativeShim.prefsInvoke(WinGlassNativeShim.DELEGATE_AUTO_HIDE)));
                 out.put("close.result", Boolean.toString(WinGlassNativeShim.glassWindowClose(window)));
                 recordDeltas(out, "close", before, counters());
                 beforeClose.set(before);
@@ -355,15 +368,17 @@ public class WinToolkitClassUnregisterNativeTest {
     }
 
     /**
-     * Posts to the toolkit window apart from the preference sinks', which have their own counter and which a WinRT
-     * event can add at any time, and the actions allocated and freed.
+     * Posts to the toolkit window apart from the preference sinks' - which a WinRT event can add at any time - from
+     * the one counter that counts only those, not as all posts minus the preference sinks':
+     * {@link WinNativeToolkit#counters()} reads the counters one by one, and a difference of two counters read
+     * separately is not a snapshot. Then the preference sinks' posts, as a diagnostic, and the actions allocated and
+     * freed.
      */
     private static void recordDeltas(Map<String, String> out, String prefix, long[] before, long[] after) {
-        long posts = after[WinGlassNativeShim.COUNTER_POST] - before[WinGlassNativeShim.COUNTER_POST];
-        long preferencePosts = after[WinGlassNativeShim.COUNTER_PREFS_POST]
-                - before[WinGlassNativeShim.COUNTER_PREFS_POST];
-        out.put(prefix + ".postDelta", Long.toString(posts - preferencePosts));
-        out.put(prefix + ".preferencePostDelta", Long.toString(preferencePosts));
+        out.put(prefix + ".postDelta", Long.toString(after[WinGlassNativeShim.COUNTER_NON_PREFS_POST]
+                - before[WinGlassNativeShim.COUNTER_NON_PREFS_POST]));
+        out.put(prefix + ".preferencePostDelta", Long.toString(after[WinGlassNativeShim.COUNTER_PREFS_POST]
+                - before[WinGlassNativeShim.COUNTER_PREFS_POST]));
         out.put(prefix + ".allocDelta", Long.toString(after[WinGlassNativeShim.COUNTER_ACTION_ALLOC]
                 - before[WinGlassNativeShim.COUNTER_ACTION_ALLOC]));
         out.put(prefix + ".freeDelta", Long.toString(after[WinGlassNativeShim.COUNTER_ACTION_FREE]

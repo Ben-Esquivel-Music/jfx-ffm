@@ -77,8 +77,10 @@ public:
      * gwin_terminate_loop's step once its DestroyWindow has destroyed the toolkit window: unregisters the class of
      * every window destroyed so far. StaticWindowProc records a window's class atom at its WM_NCDESTROY in a list with
      * its own lock, held around each list operation only; the whole list is detached under it, UnregisterClass runs
-     * outside it, and an atom whose UnregisterClass fails is linked back. Any thread; never with the publication
-     * lock held.
+     * outside it, and an atom whose UnregisterClass fails is linked back. The whole step holds the drain lock
+     * (BaseWnd.cpp), as does the unregister a destroyed window posts, so it waits while another thread unregisters
+     * recorded atoms and then sees the ones that thread linked back. Any thread; never with the publication lock
+     * held, never from DllMain.
      */
     static void UnregisterRetiredClasses();
 

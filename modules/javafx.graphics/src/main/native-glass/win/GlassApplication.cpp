@@ -484,6 +484,8 @@ bool GlassApplication::PostToToolkit(UINT msg, WPARAM wParam, LPARAM lParam, boo
         GwinTestCountCall(GWIN_TEST_COUNTER_POST, hWnd);
         if (msg == WM_PREFERENCES_CHANGED) {
             GwinTestCount(GWIN_TEST_COUNTER_PREFS_POST);
+        } else {
+            GwinTestCount(GWIN_TEST_COUNTER_NON_PREFS_POST);
         }
         posted = ::PostMessage(hWnd, msg, wParam, lParam) != FALSE;
     } else if (msg == WM_PREFERENCES_CHANGED) {
