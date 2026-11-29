@@ -606,13 +606,11 @@ void gwin_run_loop(int64_t launchable_id)
 void gwin_terminate_loop(void)
 {
     HWND hWnd = GlassApplication::GetToolkitHWND();
-    if (::IsWindow(hWnd)) {
-        ::DestroyWindow(hWnd);
-    }
-    // DestroyWindow may have deleted the toolkit object, so only the publication is read again. When the
-    // WM_NCDESTROY arm retired the window read above, every Glass window destroyed so far, this one included, has
-    // recorded its class atom at its own WM_NCDESTROY.
-    if (hWnd != NULL && GlassApplication::GetToolkitHWND() != hWnd) {
+    // DestroyWindow's answer, not a second read, says that this call destroyed the window read above: the call may
+    // delete the toolkit object, and a toolkit created since on another thread may be published under the same HWND
+    // value. When it answers nonzero, every Glass window destroyed so far, this one included, has recorded its class
+    // atom at its own WM_NCDESTROY.
+    if (::IsWindow(hWnd) && ::DestroyWindow(hWnd)) {
         BaseWnd::UnregisterRetiredClasses();
     }
 }

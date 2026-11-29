@@ -11,12 +11,12 @@
   unregistered when the toolkit is shut down normally.
 - **Done when:** Tests in child JVMs end the toolkit thread both ways, and later calls return "no toolkit" and do not
   hang; no window class of a toolkit that was shut down normally stays registered.
-- **State:** Implemented 2026-11-27 on Windows, not committed, no PR. Graphics tests: 26,911 (13 new), 0 failures.
-- **Left to do (owner):** commit, PR and CI; the Windows robot and `tests/system` runs (commands under
-  "Implementation"); file the two upstream issues; rule on one finding outside the story.
+- **State:** Implemented 2026-11-27 on Windows, in PR #78 (open). Graphics tests: 26,911 (13 new), 0 failures on this
+  machine. Not yet committed: a review fix, and a correction to the test that failed in Windows CI (cause not known).
+- **Left to do (owner):** commit both, CI; Windows robot and `tests/system` runs; file two upstream issues; rulings.
 
-**Status:** 🔶 Implemented, not committed (2026-11-27, Windows; working tree on `4c77b04012`). What is left is under
-"In short". The status before the implementation:
+**Status:** 🔶 Implemented (2026-11-27, Windows), committed as `0cc49aa5dc` in PR #78, open; a review fix and a test
+correction of 2026-11-28 are not committed. What is left is under "In short". The status before the implementation:
 📋 Ready (filed 2026-10-01; found while redesigning US-039 part 1 after PR review; revised the same day
 after a review of this story, and again after the PR review of that revision, which replaced part 1's
 fiber-local-storage callback, and once more after a review of that change; read: `GlassApplication.cpp:44-135`,
@@ -306,42 +306,42 @@ Merged and verified on Windows. `backlog/README.md` is updated. For each part, t
 openjdk/jfx shares the defect, and drafts an upstream issue where it does.
 
 ## Implementation (2026-11-27, Windows)
-- **What was wrong.** Part 1: only the toolkit window's `WM_NCDESTROY` retired the toolkit, and Windows sends none when
-  the window's thread ends. Part 2: the class unregistering that `~BaseWnd` posts never runs at shutdown.
 - **What changed.** A `DllMain` in glass.dll acts when the toolkit thread ends. It and the `WM_NCDESTROY` arm share one
   teardown, `RetirePublication`: under the exclusive lock it compares, clears the publication and `pInstance`, detaches
   the queued calls, then unlocks and marks them not run; `WM_CREATE` publishes under that lock. `gwin_terminate_loop`
-  unregisters the classes recorded at `WM_NCDESTROY`. Files: `GlassApplication`, `BaseWnd`, `glass_win_api`,
-  `glass_win_test`, a CMake comment, the shim, 4 test files. No production Java, pom or release export changed; ABI 7.
+  unregisters the recorded classes when its `DestroyWindow` answers nonzero. No production Java or pom changed.
 - **Not as in "Proposed fix".** (1) `pInstance` is set and cleared with the publication, by either caller, so it never
   outlives an ended toolkit and an old window cannot clear it. (2) No lock holder may wait for the loader lock, which
   `DllMain` holds: user32 is delay-loaded, so `gwin_app_create` resolves its imports before any guarded call.
   (3) Classes are recorded at `WM_NCDESTROY`, as `~BaseWnd` can run after the drain; the toolkit-atom step is dropped.
-- **Verified:** `mvn -o -B -ntp -pl modules/javafx.graphics -am clean test`, run alone after the last change: exit 0,
-  10:30 min; jslc 437, base 5,510, graphics 26,911 tests, 0 failures or errors. The baseline at `4c77b04012` differs
-  only by the new `WinToolkitThreadEndNativeTest` (8) and `WinToolkitClassUnregisterNativeTest` (4) and by
-  `WinReleaseGlassLibraryTest` (4 to 5). 13 mutants, 16 runs, all killed, each breaking one piece, such as the
-  thread-end action, a compare, a lock, the rundown, the drain or the release `DllMain`. Release glass.dll: 97
-  exports as before, none `gwin_test_`; test build 134, 37 hooks (was 123 and 26); 532 generated sources md5-identical.
-- **Records.** On glass.dll as in the probe: an ended thread's window is gone, no `WM_NCDESTROY` before `DllMain` (S1);
-  neither `DeleteFiber` nor `ConvertFiberToThread` retires (S2a, S3a); `System.exit` on the toolkit thread with a parked
-  poster exits with its status in 402 ms (S4); the ending thread waits for the parked poster, its post queued (S9). Not
-  repeated: S1a, S3b, loader-lock readings, timings. `dumpbin /TLS`: no callback in release, one in the test build, as
-  before. The queued runnable never ran (COM item). The fiber test clears the callback tables, so no upcall. Thread-id
-  reuse cannot be forced; the cleared id is pinned. The "event set, record not marked" mutant is equivalent; one marking
-  the record done replaced it. US-039 part 1's teardown tests and `WinApplicationNativeTest` are unchanged and pass.
-- **Added:** a class test of a window closed while the toolkit runs (the posted action) and a release-build thread-end
-  test (the others load the test build). **Declined** (never seen): the class left by a failed `CreateWindowEx`
-  (handle exhaustion only); a stricter queue check (a foreign message plus a lost race); two rewordings (a new gate).
-- **Not covered:** `TerminateThread`; a lock holder that never releases; a toolkit replaced without teardown; an ended
-  thread's windows and classes; the loader-lock rule (review and probe only); the release test's early return.
-- **Upstream** (openjdk/jfx): part 1 partly shared, part 2 shared; two issue drafts outside the repository, not filed.
-- **Left for the owner:** commit (add the two new test classes), PR, CI, the upstream issues; on Windows, not run here:
+- **Verified:** `mvn -o -B -ntp -pl modules/javafx.graphics -am clean test` on 2026-11-28, alone after the last change:
+  exit 0, 07:49 min; jslc 437, base 5,510, graphics 26,911 tests, 0 failures or errors; per class as on 2026-11-27,
+  which differed from the baseline at `4c77b04012` only by the 13 new tests. 15 mutants, 18 runs, all killed. Exports
+  as on 2026-11-27 (release 97, none `gwin_test_`; test build 134); ABI 7; 532 generated sources md5-identical.
+- **Review (PR #78).** The cleanup re-read the published toolkit window after `DestroyWindow`, so it was skipped if a
+  toolkit created since on another thread had a window of the same handle value, and the classes stayed registered.
+  Valid in principle, never seen. It now runs when that `DestroyWindow` answers nonzero, reading nothing after it;
+  mutants killed: call removed, cleanup moved first. No test or hook: as with thread ids, handle reuse cannot be forced,
+  and nothing is read there. Accepted: ignoring the answer would pass the tests, harmlessly (a live window's class stays
+  recorded); a call nested in the toolkit window's destruction is open (undocumented; needs a clipboard serializer).
+- **CI**, first run: Linux, macOS and "No JNI" passed; Windows x64 failed one test, not caused by this PR (triage, not
+  confirmed on the runner): `WinPreferenceToolkitLifecycleTest.aSecondToolkitOnANewThreadInitialisesWinRtAgain`. Its
+  second toolkit's UISettings activation failed in US-029's unchanged code, which drops the error code. The test made
+  that toolkit after `Thread.join`, which can return before the native thread ends; it now waits on both thread handles
+  and asserts it. Whether that was the cause is unknown; it passes here. An error-code story is proposed, none filed.
+- **Records** on glass.dll: S1, S2a, S3a, S9 as in the probe; S4 exits with its status in 402 ms; not repeated: S1a,
+  S3b, loader-lock readings, timings; `dumpbin /TLS` as before; no queued runnable or upcall ran; the cleared thread id
+  is pinned; one equivalent mutant replaced. Unchanged: US-039 part 1's teardown tests, `WinApplicationNativeTest`.
+- **Declined** (never seen): a failed `CreateWindowEx`'s class, a stricter queue check, two rewordings. **Not covered:**
+  `TerminateThread`; a lock holder that never releases; a toolkit replaced without teardown; an ended thread's windows
+  and classes; the loader-lock rule (review and probe only); the release test's early return.
+- **Outside the story:** after a refusal `submitForLaterInvocation` drops the runnable and `InvokeLaterDispatcher` waits
+  on, so later `runLater` tasks never run (never seen). A story is proposed; none is filed without the owner's yes.
+- **Left for the owner:** commit, push, CI; rulings above; two upstream issues; on Windows:
 ```
 mvn -pl tests/system -am test -DFULL_TEST=true -Dsurefire.failIfNoSpecifiedTests=false -Dtest=WinApplicationStartupTest
 mvn -pl tests/system -am test -DFULL_TEST=true -DUSE_ROBOT=true
 ```
-- **Outside the story:** after a refusal `submitForLaterInvocation` drops the runnable and `InvokeLaterDispatcher` waits
-  on, so later `runLater` tasks never run (never seen). A story is proposed; none is filed without the owner's yes.
-- **Logs** and the upstream drafts are in a session scratch directory, which a clean-up can remove:
-  `C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/a68d922f-9724-48c5-a0a3-a6ff0a390dfc/scratchpad/us052`
+- **Upstream:** part 1 partly shared, part 2 shared; not filed. **Logs** of 2026-11-27, then 2026-11-28 (drafts v3):
+  C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/a68d922f-9724-48c5-a0a3-a6ff0a390dfc/scratchpad/us052,
+  C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/c6d68301-35bb-4f0b-8d3a-070f8cd2ba76/scratchpad/pr78-review1

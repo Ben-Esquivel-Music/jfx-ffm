@@ -67,7 +67,7 @@ The code of these is on `master`. What is left is for the owner. Each story's "I
 | [US-027](US-027-add-a-rust-toolchain-to-the-native-build-and-ci.md) | Add Rust to the native build and CI | PR #66 | Confirm two side effects; record a green CI run |
 | [US-028](US-028-build-and-link-the-rust-slices-on-macos.md) | Build and link the Rust code on macOS | PR #70 | Confirm the side effects |
 | [US-029](US-029-port-the-glass-windows-winrt-preferences-to-rust.md) | Move the Windows system-settings code of Glass to Rust | PR #76 | `tests/system` preference tests; manual check; accept the side effects |
-| [US-052](US-052-fix-two-glass-windows-toolkit-teardown-gaps.md) | Windows: refuse calls once the toolkit thread has ended without a shutdown, and unregister the window classes | not merged | Commit and open its PR; robot and `tests/system` runs on Windows; two upstream issues; one ruling |
+| [US-052](US-052-fix-two-glass-windows-toolkit-teardown-gaps.md) | Windows: refuse calls once the toolkit thread has ended without a shutdown, and unregister the window classes | PR #78, open | Commit the review fix and get CI green; robot and `tests/system` runs on Windows; two upstream issues; rulings |
 | [US-062](US-062-fix-two-prism-sw-fixed-point-edge-cases.md) | Fix two rounding slips in the software renderer | not merged | Bring the branch up to date and open its PR |
 
 US-063 (*blend a partly covered box edge under `SRC` by its coverage in the software compositor*) was filed on the

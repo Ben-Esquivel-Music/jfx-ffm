@@ -780,11 +780,12 @@ GLASS_WIN_EXPORT void gwin_run_loop(int64_t launchable_id);
  * gwin_invoke_and_wait still queued from another thread (they answer GWIN_ERR_NO_TOOLKIT, their runnables
  * not run), and the pump in gwin_run_loop returns. From then on every gwin_invoke_later and
  * gwin_invoke_and_wait is refused, also one made by the runnable that called this after it returns.
- * Then, when the published HWND is no longer the one read - the WM_NCDESTROY arm retired it - it unregisters
- * the window class of every Glass window destroyed so far, the toolkit window's included: BaseWnd records a
- * window's class atom at its WM_NCDESTROY, and an atom whose UnregisterClass fails stays recorded. It reads no
- * toolkit object after DestroyWindow, which may have deleted it. A call that destroyed nothing (another
- * thread, a second call) unregisters nothing. Not covered, their classes stay registered: a Glass window
+ * Then, when DestroyWindow answers nonzero - this call destroyed the window read - it unregisters the window
+ * class of every Glass window destroyed so far, the toolkit window's included: BaseWnd records a window's
+ * class atom at its WM_NCDESTROY, and an atom whose UnregisterClass fails stays recorded. After DestroyWindow
+ * it reads neither a toolkit object, which may be deleted, nor the publication, under which a toolkit created
+ * since on another thread may stand with the same HWND value. A call that destroyed nothing (another thread, a
+ * second call) unregisters nothing. Not covered, their classes stay registered: a Glass window
  * destroyed after this has returned; windows never destroyed, alive at terminate or freed by a thread end;
  * the retirement by DllMain; a toolkit window destroyed by a foreign DestroyWindow; a window whose
  * RegisterClassEx succeeded and whose CreateWindowEx failed, when this runs before the loop dispatched its
