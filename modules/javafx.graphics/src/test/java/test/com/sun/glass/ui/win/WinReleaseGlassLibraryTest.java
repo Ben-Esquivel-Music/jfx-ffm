@@ -26,6 +26,7 @@
 package test.com.sun.glass.ui.win;
 
 import com.sun.glass.ui.win.WinGlassNativeShim;
+import com.sun.glass.ui.win.WinGlassNativeShim.SentMessage;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -69,7 +70,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * A second child on the release build ends a toolkit thread without {@code gwin_terminate_loop} while a
  * {@code gwin_invoke_and_wait} from another thread is queued for it, with production exports only: the release
  * build's {@code DllMain} must retire the thread's publication and release the call, as the thread-end tests of the
- * test build prove for that build.
+ * test build prove for that build. With no hook to count the queued call, the child proves the caller is inside the
+ * library's wait for it: the caller owns a window, and a message sent to that window is answered while the call
+ * waits, because that wait is the only place the caller retrieves messages, and it is entered only once the call is
+ * queued.
  * <p>
  * Nothing is skipped: on Windows the release {@code glass.dll} must exist, because this module builds it, and a
  * missing one fails. {@code -Dwin.glass.releaseLibraryDir=<dir>} ({@link #RELEASE_DIR_PROPERTY}) points the children at
@@ -112,6 +116,12 @@ public class WinReleaseGlassLibraryTest {
 
     /** How long the thread-end child waits for any one step that should happen. */
     private static final int WAIT_MILLIS = 8_000;
+
+    /** {@code WM_GETTEXTLENGTH} of {@code winuser.h}. */
+    private static final int WM_GETTEXTLENGTH = 0x000E;
+
+    /** The text of the waiting caller's window, whose length is what {@code WM_GETTEXTLENGTH} answers. */
+    private static final String B_WINDOW_TEXT = "answered inside the wait";
 
     /** The child of the release library's tests, launched by whichever of those needs it first. */
     private static WinGlassChildJvm.Run releaseRun;
@@ -195,9 +205,11 @@ public class WinReleaseGlassLibraryTest {
      * The release build retires a toolkit thread that ends without {@code gwin_terminate_loop}, as the test build's
      * thread-end tests prove it for the test build: a {@code gwin_invoke_and_wait} queued from another thread before
      * the toolkit thread ended returns {@code GWIN_ERR_NO_TOOLKIT}, its runnable not run. With no hook in this build
-     * the child proves the call queued with a system call that does not depend on the library -
-     * {@code GetQueueStatus} on the toolkit thread sees the sent message waiting - and bounds the wait for its
-     * return: a call that is never released fails the bound.
+     * the child proves the call queued with system calls that do not depend on the library: a
+     * {@code WM_GETTEXTLENGTH} sent to the caller's own window is answered while the caller is in the call, which
+     * only the library's wait for a queued call does, and, more weakly, {@code GetQueueStatus} on the toolkit thread
+     * sees a sent message waiting. It bounds the wait for the call's return: a call that is never released fails the
+     * bound.
      */
     @Test
     @Timeout(120)
@@ -218,7 +230,14 @@ public class WinReleaseGlassLibraryTest {
         assertEquals("true", run.value("a.created"), run.describe());
         assertNotEquals("0x0", run.value("toolkit.hwnd"), "gwin_app_create made no toolkit window: "
                 + run.describe());
+        assertNotEquals("0x0", run.value("b.window"), "B created no window of its own: " + run.describe());
         assertEquals("true", run.value("b.calling"), run.describe());
+        if (!"true".equals(run.value("b.inNativeWait"))) {
+            fail("INVALID RUN, not a pass: B never answered the WM_GETTEXTLENGTH sent to its own window (answered "
+                    + run.value("send.returned") + ", result " + run.value("send.result") + ", GetLastError "
+                    + run.value("send.lastError") + "), so it was not inside the library's wait for its queued"
+                    + " gwin_invoke_and_wait and the toolkit thread was not released: " + run.describe());
+        }
         if (!"true".equals(run.value("a.sawPendingSend"))) {
             fail("INVALID RUN, not a pass: B's gwin_invoke_and_wait was never seen queued in the toolkit thread's"
                     + " message queue (GetQueueStatus) before the toolkit thread was released to end, so the run"
@@ -236,14 +255,19 @@ public class WinReleaseGlassLibraryTest {
                 run.describe());
         assertEquals("false", run.value("runnable.ran"),
                 "the queued runnable ran although its toolkit thread ended: " + run.describe());
+        assertEquals("true", run.value("b.windowDestroyed"), run.describe());
         assertEquals(0, run.exitCode(), run.describe());
     }
 
     /**
      * Runs in {@link WinGlassChild}, with {@code java.library.path} set to the release directory alone, so only the
-     * production exports exist. A creates the toolkit, polls its queue status until B's call waits in it and then
-     * waits on a latch, retrieving no message at all, so B's call stays queued until A ends. Both are daemons: a B
-     * that is never released cannot hold the child.
+     * production exports exist. A creates the toolkit, polls its queue status until a sent message waits in it and
+     * then waits on a latch, retrieving no message at all, so B's call stays queued until A ends. B creates a
+     * message-only window, says it is calling, calls {@code gwin_invoke_and_wait} and destroys its window once the
+     * call has returned. This thread then sends that window {@code WM_GETTEXTLENGTH}: B answers it only from inside
+     * the library's wait for its queued call, the one place B retrieves messages, so an answer proves the call
+     * queued and B waiting, where B's latch alone does not - B counts it down before its downcall. A is released only
+     * once both checks held. All three are daemons: a thread that is never released cannot hold the child.
      */
     static void releaseThreadEnd(Map<String, String> out) {
         out.put("library.path", System.getProperty("java.library.path"));
@@ -269,21 +293,40 @@ public class WinReleaseGlassLibraryTest {
         }
         AtomicBoolean ran = new AtomicBoolean();
         AtomicBoolean bReturned = new AtomicBoolean();
+        AtomicLong bWindow = new AtomicLong();
         CountDownLatch calling = new CountDownLatch(1);
         CountDownLatch bDone = new CountDownLatch(1);
         WinNativeToolkit.startThread("B", () -> {
+            bWindow.set(WinGlassNativeShim.createMessageOnlyStatic(B_WINDOW_TEXT));
+            out.put("b.window", WinNativeToolkit.hex(bWindow.get()));
             calling.countDown();
-            int status = WinGlassNativeShim.toolkitInvokeAndWait(() -> {
-                System.err.println("the queued gwin_invoke_and_wait runnable runs on " + Thread.currentThread());
-                ran.set(true);
-            });
-            out.put("b.status", Integer.toString(status));
-            bReturned.set(true);
-            bDone.countDown();
+            if (bWindow.get() == 0) {
+                return;
+            }
+            try {
+                int status = WinGlassNativeShim.toolkitInvokeAndWait(() -> {
+                    System.err.println("the queued gwin_invoke_and_wait runnable runs on " + Thread.currentThread());
+                    ran.set(true);
+                });
+                out.put("b.status", Integer.toString(status));
+                bReturned.set(true);
+            } finally {
+                out.put("b.windowDestroyed", Boolean.toString(WinGlassNativeShim.destroyWindow(bWindow.get())));
+                bDone.countDown();
+            }
         });
         out.put("b.calling", Boolean.toString(WinNativeToolkit.await(calling, WAIT_MILLIS)));
-        if (!WinNativeToolkit.await(queued, 2 * WAIT_MILLIS)) {
-            // Without A's report the run proves nothing, so A is not released: the parent fails the run as invalid.
+        if (bWindow.get() == 0) {
+            return;
+        }
+        SentMessage sent = WinGlassNativeShim.sendMessageTimeout(bWindow.get(), WM_GETTEXTLENGTH, WAIT_MILLIS);
+        out.put("send.returned", Long.toString(sent.returned()));
+        out.put("send.result", Long.toString(sent.result()));
+        out.put("send.lastError", Integer.toString(sent.lastError()));
+        boolean inNativeWait = sent.returned() != 0 && sent.result() == B_WINDOW_TEXT.length();
+        out.put("b.inNativeWait", Boolean.toString(inNativeWait));
+        if (!inNativeWait || !WinNativeToolkit.await(queued, 2 * WAIT_MILLIS)) {
+            // Without both reports the run proves nothing, so A is not released: the parent fails the run as invalid.
             return;
         }
         out.put("b.blockedAtRelease", Boolean.toString(!bReturned.get()));

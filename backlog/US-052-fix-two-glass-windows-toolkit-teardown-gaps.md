@@ -11,12 +11,12 @@
   unregistered when the toolkit is shut down normally.
 - **Done when:** Tests in child JVMs end the toolkit thread both ways, and later calls return "no toolkit" and do not
   hang; no window class of a toolkit that was shut down normally stays registered.
-- **State:** Implemented 2026-11-27 on Windows, PR #78 (open). Graphics tests: 26,911, 0 failures. The fixes of reviews
-  1 and 2 are committed and passed CI on all systems; the third review's fix (2026-11-29, test harness only) is not.
-- **Left to do (owner):** commit, CI, review reply; Windows robot and `tests/system` runs; two upstream issues; rulings.
+- **State:** Implemented 2026-11-27 on Windows, PR #78 (open). The fixes of reviews 1 to 3 are committed (the third as
+  `2a6068ac2c`) and passed CI. The Codex review of 2026-11-30 is fixed, not committed. Graphics tests: 26,918, 0 failed.
+- **Left to do (owner):** commit, CI, review replies; Windows robot and `tests/system` runs; upstream issues; rulings.
 
-**Status:** 🔶 Implemented (2026-11-27, Windows), committed as `0cc49aa5dc`, `89df6e9a39` and `b81909258f` in PR #78,
-open; the fix for the third review, of 2026-11-29, is not committed.
+**Status:** 🔶 Implemented (2026-11-27, Windows), committed as `0cc49aa5dc`, `89df6e9a39`, `b81909258f` and
+`2a6068ac2c` in PR #78, open; the fix for the Codex review of 2026-11-30 is not committed.
 What is left is under "In short". The status before the implementation:
 📋 Ready (filed 2026-10-01; found while redesigning US-039 part 1 after PR review; revised the same day
 after a review of this story, and again after the PR review of that revision, which replaced part 1's
@@ -117,10 +117,11 @@ Paths are relative to `modules/javafx.graphics/src/main/native-glass/win`.
      function, which compares the thread id again under the guard, against what is published at that moment. So
      a thread that ends after its toolkit was torn down or replaced leaves the other toolkit published, and so
      does the `WM_NCDESTROY` of a window that is no longer the published one, also when one thread created
-     both. Nothing is stored per thread or per fiber at `WM_CREATE` beyond the publication. The `WM_NCDESTROY`
-     arm's `PlatformSupport::DiscardDeferredPreferences()` and its `pInstance = NULL` are gated by the same compare,
-     so the teardown of a window that is no longer published cannot drop the preference types a sink kept for the
-     toolkit published since, nor clear that toolkit's instance.
+     both. Nothing is stored per thread or per fiber at `WM_CREATE` beyond the publication (since 2026-11-30, also the
+     thread's toolkit window, which only the loops and `WM_NCDESTROY` read). The `WM_NCDESTROY` arm's
+     `PlatformSupport::DiscardDeferredPreferences()` and its `pInstance = NULL` are gated by the same compare, so the
+     teardown of a window that is no longer published cannot drop the preference types a sink kept for the toolkit
+     published since, nor clear that toolkit's instance.
    - **Publication under the guard.** `WM_CREATE` stores the HWND and then the thread id inside the exclusive
      guard, where US-039 part 1 stores them with no lock. A second `gwin_app_create` is allowed ("A second call
      leaks the first instance", `glass_win_api.h:646-647`), so a thread whose toolkit was never torn down can
@@ -308,41 +309,41 @@ openjdk/jfx shares the defect, and drafts an upstream issue where it does.
 
 ## Implementation (2026-11-27, Windows)
 - **What changed.** When the toolkit thread ends, glass.dll's `DllMain` clears the publication and refuses queued calls,
-  as `WM_NCDESTROY` does. `gwin_terminate_loop` unregisters the recorded classes once `DestroyWindow` succeeds. No
-  production Java or pom changed. **Unlike "Proposed fix":** `pInstance` is in the publication; user32 is bound first,
-  so no lock holder waits for the loader lock; `WM_NCDESTROY` records the atom, as `~BaseWnd` can run after the drain.
-- **Verified:** `mvn -o -B -ntp -pl modules/javafx.graphics -am clean test` on 2026-11-29, alone after the last change:
-  exit 0, 12:30 min; jslc 437, base 5,510, graphics 26,911 tests, 0 failures or errors; per class as on 2026-11-28 and
-  2026-11-27, which differed from the baseline `4c77b04012` only by the 13 new tests. 19 mutants, 22 runs, all killed.
-  Exports as on 2026-11-28 (release 97, none `gwin_test_`; test build 134); ABI 7; 532 generated sources md5-identical.
-- **Review 1 (PR #78):** valid in principle, never seen: after `DestroyWindow` the cleanup re-read the published handle
-  and skipped the classes if a newer toolkit reused it. Now it reads nothing after (2 mutants; reuse cannot be forced).
-- **Review 2 (2026-11-29):** two findings, valid, never seen. (1) Two toolkits ending at once could leave a class
-  registered (JavaFX never runs two; C-ABI callers can). Fix: a drain lock held by the cleanup and a posted unregister
-  until its atom is freed or put back; nothing prints or allocates under it. By review: a test needs a hold point in it;
-  a posted unregister keeping it fails one. (2) A preference post between two counter reads could skew counts: one
-  test-build counter read once closes it by construction (no test can force it); a test shows such posts left out.
-- **Review 3 (2026-11-29):** one finding, valid, never seen. The exit test's child wrote its results file without the
-  lock and "final write done" flag, so the harness thread noting glass.dll could land an older copy last or tear it: a
-  false failure. Fix, harness only: `writeFinal` records glass.dll, then under the lock sets the flag and writes;
-  `write` is private. Forced pauses: old code fails, the fix passes. Mutants: no flag or no lock fails, controls pass;
-  no glass.dll keys passes (no exit-test check). No permanent test (needs a harness pause hook): closed by construction.
-- **CI.** First run: one Windows test failed, by triage not this PR's: a WinRT activation failed in US-029's code, which
-  drops the error code. The test now waits on both thread handles, as `Thread.join` can return early. Second run and
-  that of `b81909258f`: all six jobs passed; the cause is still unknown. An error-code story is proposed, not filed.
-- **Records** on glass.dll: S1, S2a, S3a, S9 as in the probe; S4 ends in 402 ms with its status; not repeated: S1a, S3b,
-  loader-lock readings; `dumpbin /TLS` as before; no queued runnable or upcall ran; US-039's teardown tests unchanged.
-- **Accepted:** a mutant ignoring `DestroyWindow`'s answer would pass harmlessly; a terminate inside toolkit-window
-  destruction is open. **Proposed, not filed:** a refused call stalls `runLater` (never seen). **Declined**, never seen
-  or cosmetic: a failed `CreateWindowEx`'s class, a stricter queue check, four text edits. **Not covered:** part 1's
-  list in "Proposed fix"; ended threads' windows; a killed drain-lock holder (later cleanups block; nothing kills one).
-- **Left for the owner:** commit, push, CI; the reply to review 3; rulings above; file two upstream issues; on Windows:
+  as `WM_NCDESTROY` does. `gwin_terminate_loop` unregisters the recorded classes once `DestroyWindow` succeeds. **Unlike
+  "Proposed fix":** `pInstance` is in the publication; user32 is bound first, so no lock holder waits for the loader
+  lock; `WM_NCDESTROY` records the atom; `WM_CREATE` also sets a per-thread value. No production Java or pom changed.
+- **Verified:** `mvn -o -B -ntp -pl modules/javafx.graphics -am clean test` on 2026-11-30 after the last change: exit 0;
+  jslc 437, base 5,510, graphics 26,918, 0 failures or errors; per class only review 4's 7 new tests differ from
+  2026-11-29 (26,911); exports, ABI 7 unchanged. Records: no queued runnable ran; S1a, S3b, loader lock not redone.
+- **Reviews 1 to 3** (valid, never seen): the class cleanup reads nothing after `DestroyWindow` (handle reuse); a drain
+  lock covers two toolkits ending at once (no test: needs a hold point); one test-counter read; the exit test's child
+  writes last, locked, flagged done (no permanent test). **CI:** green to `2a6068ac2c`. An early failure in US-029's
+  WinRT activation (error code dropped) is unexplained (story proposed); its test now waits on both thread handles.
+- **Review 4 (Codex, 2026-11-30):** five valid findings; (1) to (3), reproduced by the reviewer, need two toolkits in a
+  process or a terminate in a destroy callback, never JavaFX's case. (1) A call queued on a replaced toolkit stayed
+  blocked after its window's destroy, which now frees it. (2) The replaced toolkit's loop outlived its window: a loop
+  now runs while its thread's last toolkit window exists, whose destroy sets a self-cancelling 10 ms timer to wake
+  `GetMessage` (a posted wake hung: a full queue refuses it); this also ends a loop after a destroy in a sent message,
+  formerly a known limit. (3) A terminate in a window's destroy callback left its class: `gwin_window_close` now drains
+  after it. (4) A settings change could void a test: it now counts queued calls. (5) A release test could pass with
+  nothing queued: its caller now answers a message only the native wait handles. **Added:** the wake; full-queue and
+  once-only timer tests; an unlink target compare. **Shown:** old DLLs fail 13 tests; 9 of 13 mutants die as predicted,
+  the uncancelled timer later (126 `WM_TIMER`s, not 1); forced, the old (4) and (5) tests fail or pass wrongly.
+- **Accepted:** a mutant ignoring `DestroyWindow`'s answer passes harmlessly; a terminate inside toolkit-window
+  destruction is open; a replaced toolkit's loop ends only with its window or a `WM_QUIT`, not when its successor ends;
+  a pump that never dispatches the timer keeps it until its thread ends (an embedder; Windows 7 Narrator);
+  `gwin_window_close` skips its drain if another thread publishes a toolkit between its refused post and its check.
+  **Proposed, not filed:** a refused call stalls `runLater`. **Declined:** a failed `CreateWindowEx`'s class, a stricter
+  queue check, four text edits, a test of two toolkit windows on one thread. **Review only:** the unlink compare; the
+  queued count's order. **Not covered:** part 1's list in "Proposed fix"; ended threads' windows; a killed drain-lock
+  holder; a replaced toolkit's thread reads the shared instance; `FullScreenWindow::Close`, `BackgroundWindow::Close`.
+- **Left for the owner:** commit (`git add` the new `WinDisplacedToolkitNativeTest.java`), push, CI; replies to reviews
+  3 and 4 (draft in `pr78-codex1/writeup`); rulings; upstream issues (part 2 shared, part 1 partly); on Windows:
 ```
 mvn -pl tests/system -am test -DFULL_TEST=true -Dsurefire.failIfNoSpecifiedTests=false -Dtest=WinApplicationStartupTest
 mvn -pl tests/system -am test -DFULL_TEST=true -DUSE_ROBOT=true
 ```
-- **Upstream:** part 2 shared, part 1 partly; not filed. **Logs** by day from 2026-11-27 (drafts v4 in the third):
-  C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/a68d922f-9724-48c5-a0a3-a6ff0a390dfc/scratchpad/us052
-  C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/c6d68301-35bb-4f0b-8d3a-070f8cd2ba76/scratchpad/pr78-review1
-  C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/eae5c343-c449-46ab-9218-6c8a32731832/scratchpad/pr78-review2
-  C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/48173d8b-daeb-4c02-baa1-a7ef5b800c56/scratchpad/pr78-review3
+- **Logs** in C:/Users/bestq/AppData/Local/Temp/claude/50b9cf433e233190/`<session>`/scratchpad/`<folder>`, in order:
+  a68d922f-9724-48c5-a0a3-a6ff0a390dfc us052, c6d68301-35bb-4f0b-8d3a-070f8cd2ba76 pr78-review1,
+  eae5c343-c449-46ab-9218-6c8a32731832 pr78-review2 (upstream drafts v4), 48173d8b-daeb-4c02-baa1-a7ef5b800c56
+  pr78-review3, cb4f19ea-d221-440f-92bc-9b24164aa721 pr78-codex1.

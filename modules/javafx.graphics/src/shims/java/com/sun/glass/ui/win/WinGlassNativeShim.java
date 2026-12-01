@@ -4666,9 +4666,10 @@ public final class WinGlassNativeShim {
     public static final int COUNTER_DLLMAIN_RETIRE = 13;
     public static final int COUNTER_USER32_RESOLVED = 14;
     public static final int COUNTER_NON_PREFS_POST = 15;
+    public static final int COUNTER_ACTION_QUEUED = 16;
 
     /** {@code GWIN_TEST_COUNTER_COUNT}: how many counters there are, the first index the library does not know. */
-    public static final int COUNTER_COUNT = 16;
+    public static final int COUNTER_COUNT = 17;
 
     /** {@code enum GwinTestGate}: the gate whose holder {@link #goAndRelease} releases. */
     public static final int GATE_PARK = 0;
@@ -5228,20 +5229,30 @@ public final class WinGlassNativeShim {
      * instead of ending the JVM. Before the window exists; nothing puts the production table back.
      */
     public static synchronized void installWindowCloseTable(Consumer<Long> onClose) {
-        WindowCloseTable.onClose = onClose;
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment table = arena.allocate(WinWindowCallbacks.GWIN_WINDOW_CALLBACKS_LAYOUT);
-            table.set(ADDRESS, WinWindowCallbacks.GWIN_WINDOW_CALLBACKS_LAYOUT.byteOffset(
-                    PathElement.groupElement("notify_close")), WindowCloseTable.CLOSE_STUB);
-            requireHookOk((int) WindowCloseTable.SET_WINDOW_CALLBACKS.invokeExact(table), "gwin_window_set_callbacks");
-        } catch (Throwable t) {
-            throw hookFailure("gwin_window_set_callbacks", t);
-        }
+        WindowSlotTables.onClose = onClose;
+        WindowSlotTables.install("notify_close", WindowSlotTables.CLOSE_STUB);
     }
 
     /** What escaped the {@code onClose} of {@link #installWindowCloseTable}, in order. */
     public static List<Throwable> windowCloseFailures() {
-        return List.copyOf(WindowCloseTable.FAILURES);
+        return List.copyOf(WindowSlotTables.CLOSE_FAILURES);
+    }
+
+    /**
+     * Installs a {@code GwinWindowCallbacks} table whose {@code notify_destroy} hands its window id to
+     * {@code onDestroy} on the thread of the {@code WM_DESTROY}, and whose other slots are {@code NULL}, which the
+     * library replaces with no-ops. A throwable {@code onDestroy} lets escape is kept in
+     * {@link #windowDestroyFailures()} instead of ending the JVM. Before the window exists; nothing puts the
+     * production table back.
+     */
+    public static synchronized void installWindowDestroyTable(Consumer<Long> onDestroy) {
+        WindowSlotTables.onDestroy = onDestroy;
+        WindowSlotTables.install("notify_destroy", WindowSlotTables.DESTROY_STUB);
+    }
+
+    /** What escaped the {@code onDestroy} of {@link #installWindowDestroyTable}, in order. */
+    public static List<Throwable> windowDestroyFailures() {
+        return List.copyOf(WindowSlotTables.DESTROY_FAILURES);
     }
 
     /** {@code gwin_app_set_callbacks(NULL, NULL)}: clears the application callback table; its status. */
@@ -5273,7 +5284,9 @@ public final class WinGlassNativeShim {
     /**
      * Creates the Glass toolkit window on the calling thread, which becomes the toolkit thread: installs the
      * application callback table (idempotent) and calls {@code gwin_app_create}. One toolkit at a time: another only
-     * once the earlier toolkit window is destroyed and its {@code gwin_run_loop} has returned, on any thread.
+     * once the earlier toolkit window is destroyed and its {@code gwin_run_loop} has returned, on any thread - unless
+     * the test is about a toolkit that a second {@code gwin_app_create} displaces, as
+     * {@code WinDisplacedToolkitNativeTest} is.
      *
      * @return the toolkit HWND, or 0 when no window resulted
      */
@@ -5284,10 +5297,18 @@ public final class WinGlassNativeShim {
 
     /**
      * {@code gwin_run_loop} on the toolkit thread: runs {@code launchable} (none for {@code null}) and pumps until
-     * the toolkit window is gone.
+     * the toolkit window of the calling thread is gone.
      */
     public static void toolkitRunLoop(Runnable launchable) {
         WinGlassNative.runLoop(launchable);
+    }
+
+    /**
+     * {@code gwin_enter_nested_event_loop} on the toolkit thread: pumps until {@code gwin_leave_nested_event_loop}
+     * or until the toolkit window of the calling thread is gone.
+     */
+    public static void toolkitEnterNestedEventLoop() {
+        WinGlassNative.enterNestedEventLoop();
     }
 
     /** {@code gwin_terminate_loop}: {@code DestroyWindow} on the toolkit window. Toolkit thread only. */
@@ -5785,10 +5806,11 @@ public final class WinGlassNativeShim {
     }
 
     /**
-     * The window table of {@link #installWindowCloseTable}: its installer and its one stub, built once in
-     * {@link Arena#global()} because the library keeps the pointer for the life of the process.
+     * The window tables of {@link #installWindowCloseTable} and {@link #installWindowDestroyTable}: their installer
+     * and their two stubs, built once in {@link Arena#global()} because the library keeps the pointer for the life of
+     * the process.
      */
-    private static final class WindowCloseTable {
+    private static final class WindowSlotTables {
 
         static {
             WinGlassNative.ensureLoaded();
@@ -5799,24 +5821,47 @@ public final class WinGlassNativeShim {
         static final MethodHandle SET_WINDOW_CALLBACKS = bindGlass("gwin_window_set_callbacks",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS));
 
-        static final List<Throwable> FAILURES = new CopyOnWriteArrayList<>();
+        static final List<Throwable> CLOSE_FAILURES = new CopyOnWriteArrayList<>();
+        static final List<Throwable> DESTROY_FAILURES = new CopyOnWriteArrayList<>();
 
         static volatile Consumer<Long> onClose;
+        static volatile Consumer<Long> onDestroy;
 
-        static final MemorySegment CLOSE_STUB = closeStub();
+        static final MemorySegment CLOSE_STUB = stub("notifyClose", WinWindowCallbacks.WINDOW_NOTIFY_CLOSE_FD);
+        static final MemorySegment DESTROY_STUB = stub("notifyDestroy", WinWindowCallbacks.WINDOW_NOTIFY_DESTROY_FD);
 
-        private WindowCloseTable() {
+        private WindowSlotTables() {
+        }
+
+        /** Installs a table whose slot {@code slot} is {@code stub} and whose other slots are {@code NULL}. */
+        static void install(String slot, MemorySegment stub) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment table = arena.allocate(WinWindowCallbacks.GWIN_WINDOW_CALLBACKS_LAYOUT);
+                table.set(ADDRESS, WinWindowCallbacks.GWIN_WINDOW_CALLBACKS_LAYOUT.byteOffset(
+                        PathElement.groupElement(slot)), stub);
+                requireHookOk((int) SET_WINDOW_CALLBACKS.invokeExact(table), "gwin_window_set_callbacks");
+            } catch (Throwable t) {
+                throw hookFailure("gwin_window_set_callbacks", t);
+            }
         }
 
         /** {@code notify_close}: never lets a throwable escape, which would end the JVM. */
         static void notifyClose(long windowId) {
+            deliver(onClose, windowId, CLOSE_FAILURES);
+        }
+
+        /** {@code notify_destroy}: never lets a throwable escape, which would end the JVM. */
+        static void notifyDestroy(long windowId) {
+            deliver(onDestroy, windowId, DESTROY_FAILURES);
+        }
+
+        private static void deliver(Consumer<Long> action, long windowId, List<Throwable> failures) {
             try {
-                Consumer<Long> action = onClose;
                 if (action != null) {
                     action.accept(windowId);
                 }
             } catch (Throwable t) {
-                FAILURES.add(t);
+                failures.add(t);
             }
         }
 
@@ -5828,13 +5873,13 @@ public final class WinGlassNativeShim {
         }
 
         @SuppressWarnings("restricted")
-        private static MemorySegment closeStub() {
+        private static MemorySegment stub(String targetName, FunctionDescriptor fd) {
             try {
-                MethodHandle target = MethodHandles.lookup().findStatic(WindowCloseTable.class, "notifyClose",
-                        WinWindowCallbacks.WINDOW_NOTIFY_CLOSE_FD.toMethodType());
-                return LINKER.upcallStub(target, WinWindowCallbacks.WINDOW_NOTIFY_CLOSE_FD, Arena.global());
+                MethodHandle target = MethodHandles.lookup().findStatic(WindowSlotTables.class, targetName,
+                        fd.toMethodType());
+                return LINKER.upcallStub(target, fd, Arena.global());
             } catch (ReflectiveOperationException e) {
-                throw new AssertionError("no target notifyClose", e);
+                throw new AssertionError("no target " + targetName, e);
             }
         }
     }

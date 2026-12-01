@@ -581,10 +581,11 @@ void gwin_run_loop(int64_t launchable_id)
     }
 
     MSG msg;
-    // The GlassApplication instance may be destroyed in a nested loop.
+    // This thread's toolkit window may be destroyed in a nested loop or inside a sent message, and the published
+    // toolkit may be another thread's (glass_win_api.h, step 3).
     // Note that we leave the WM_QUIT message on the queue but who cares?
     // After each dispatch: the preference types a WinRT sink kept because its post failed.
-    while (GlassApplication::GetInstance() && ::GetMessage(&msg, NULL, 0, 0) > 0) {
+    while (GlassApplication::ThreadHasToolkitWindow() && ::GetMessage(&msg, NULL, 0, 0) > 0) {
         ::TranslateMessage(&msg);
         ::DispatchMessage(&msg);
         glass_prefs_run_deferred();
@@ -1051,7 +1052,14 @@ int32_t gwin_window_close(gwin_window_t win)
         {
             GlassWindow *pWindow = GlassWindow::FromHandle(hWnd);
             pWindow->Close();
-            return ::DestroyWindow(hWnd) ? 1 : 0;
+            const BOOL destroyed = ::DestroyWindow(hWnd);
+            // A gwin_terminate_loop inside the destroy (notify_destroy) drained the recorded classes before this
+            // window recorded its own at WM_NCDESTROY, and the unregister ~BaseWnd posts is refused with nothing
+            // published: drain again. With a toolkit published that posted unregister does it.
+            if (destroyed && GlassApplication::GetToolkitHWND() == NULL) {
+                BaseWnd::UnregisterRetiredClasses();
+            }
+            return destroyed ? 1 : 0;
         }
         LEAVE_MAIN_THREAD_WITH_hWnd;
 

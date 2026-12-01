@@ -159,11 +159,15 @@ public class WinToolkitThreadEndNativeTest {
         WinGlassChildJvm.Run run = WinGlassChildJvm.run(WinToolkitThreadEndNativeTest.class, "queuedInvokeAndWait");
         System.out.println("queued invokeAndWait: " + run.values());
         assertStarted(run, "embedder");
+        assertEquals("0", run.value("sink.status"),
+                "no AutoHideScrollBarsChanged delegate was kept, or it failed: " + run.describe());
         if (!"true".equals(run.value("gate.ok"))) {
-            fail("INVALID RUN, not a pass: the toolkit thread was to be released only once B's call was linked (notify"
-                    + " moved by exactly 1, no preference post or refusal), which never held within " + WAIT_MILLIS
+            fail("INVALID RUN, not a pass: the toolkit thread was to be released only once B's call was queued (the"
+                    + " counter of queued cross-thread calls at exactly 1), which never held within " + WAIT_MILLIS
                     + " ms: " + run.describe());
         }
+        assertTrue(Long.parseLong(run.value("gate.prefsPost")) >= 1, "the sink invoked inside the measured interval"
+                + " posted nothing, so the gate was not shown to ignore preference activity: " + run.describe());
         if (!"true".equals(run.value("b.blockedAtRelease"))) {
             fail("INVALID RUN, not a pass: B's gwin_invoke_and_wait had already returned when the toolkit thread was"
                     + " released to end, so the run tested nothing: " + run.describe());
@@ -180,9 +184,13 @@ public class WinToolkitThreadEndNativeTest {
 
     /**
      * Runs in {@link WinGlassChild}. The toolkit thread never retrieves a message, so B's call stays queued; the
-     * thread is released to end only once the notify counter shows that call linked inside the shared section.
+     * thread is released to end only once the counter of queued cross-thread calls shows that call linked and its
+     * message sent. Before B calls, this thread invokes the {@code AutoHideScrollBarsChanged} sink, so that the
+     * measured interval holds a preference post, as a WinRT event can add one at any time; the gate must not count
+     * it.
      */
     static void queuedInvokeAndWait(Map<String, String> out) {
+        WinGlassNativeShim.prefsCapture(true);
         CountDownLatch release = new CountDownLatch(1);
         ToolkitThread embedder = ToolkitThread.start("embedder", NOTHING,
                 () -> WinNativeToolkit.await(release, KEEP_ALIVE_MILLIS));
@@ -190,6 +198,8 @@ public class WinToolkitThreadEndNativeTest {
             return;
         }
         WinGlassNativeShim.observe(true);
+        out.put("sink.status",
+                Integer.toString(WinGlassNativeShim.prefsInvoke(WinGlassNativeShim.DELEGATE_AUTO_HIDE)));
         AtomicBoolean ran = new AtomicBoolean();
         AtomicBoolean bReturned = new AtomicBoolean();
         CountDownLatch bDone = new CountDownLatch(1);
@@ -203,14 +213,13 @@ public class WinToolkitThreadEndNativeTest {
             bDone.countDown();
         });
         WinGlassChild.waitFor(WAIT_MILLIS,
-                () -> WinGlassNativeShim.counter(WinGlassNativeShim.COUNTER_NOTIFY) >= 1);
-        long notify = WinGlassNativeShim.counter(WinGlassNativeShim.COUNTER_NOTIFY);
-        long prefsPost = WinGlassNativeShim.counter(WinGlassNativeShim.COUNTER_PREFS_POST);
-        long prefsRefused = WinGlassNativeShim.counter(WinGlassNativeShim.COUNTER_PREFS_REFUSED);
-        out.put("gate.notify", Long.toString(notify));
-        out.put("gate.prefsPost", Long.toString(prefsPost));
-        out.put("gate.prefsRefused", Long.toString(prefsRefused));
-        out.put("gate.ok", Boolean.toString(notify == 1 && prefsPost == 0 && prefsRefused == 0));
+                () -> WinGlassNativeShim.counter(WinGlassNativeShim.COUNTER_ACTION_QUEUED) >= 1);
+        long queued = WinGlassNativeShim.counter(WinGlassNativeShim.COUNTER_ACTION_QUEUED);
+        out.put("gate.queued", Long.toString(queued));
+        out.put("gate.notify", counter(WinGlassNativeShim.COUNTER_NOTIFY));
+        out.put("gate.prefsPost", counter(WinGlassNativeShim.COUNTER_PREFS_POST));
+        out.put("gate.prefsRefused", counter(WinGlassNativeShim.COUNTER_PREFS_REFUSED));
+        out.put("gate.ok", Boolean.toString(queued == 1));
         out.put("b.blockedAtRelease", Boolean.toString(!bReturned.get()));
         release.countDown();
         out.put("embedder.ended", Integer.toString(WinGlassNativeShim.threadWait(embedder.handle(), WAIT_MILLIS)));

@@ -111,9 +111,9 @@ ClassAtomNode *DetachClassAtoms()
 
 /*
  * The action ~BaseWnd posts. A recorded atom is unregistered only while it is still in the list: once
- * gwin_terminate_loop has unregistered it the value may name another class, and under the drain lock an atom missing
- * from the list is one that was unregistered. It leaves the list only when UnregisterClass succeeds. An unrecorded
- * atom is in no list and is unregistered as it always was, with no lock.
+ * BaseWnd::UnregisterRetiredClasses has unregistered it the value may name another class, and under the drain lock
+ * an atom missing from the list is one that was unregistered. It leaves the list only when UnregisterClass succeeds.
+ * An unrecorded atom is in no list and is unregistered as it always was, with no lock.
  */
 void UnregisterPostedClass(ATOM atom, bool recorded)
 {

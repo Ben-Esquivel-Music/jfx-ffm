@@ -114,8 +114,25 @@ public:
     static HWND GetToolkitHWND() { return sm_toolkitHwnd.load(); }
     static DWORD GetMainThreadId() { return sm_toolkitThreadId.load(); }
 
-    /* The published toolkit's instance, set and cleared with the publication. Toolkit thread only. */
+    /*
+     * The published toolkit's instance, set and cleared with the publication. Toolkit thread only; on the thread
+     * of a toolkit that a second gwin_app_create displaced it is the newer toolkit's, which is why the loops ask
+     * ThreadHasToolkitWindow instead.
+     */
     static GlassApplication *GetInstance() { return pInstance; }
+
+    /*
+     * Whether the toolkit window the calling thread created last still exists: set in that window's
+     * WM_CREATE arm, cleared in its WM_NCDESTROY arm, which also sets a one-shot thread timer so that a loop
+     * waiting in GetMessage, when the window is destroyed inside a sent message, returns and checks again. A timer,
+     * not a post: a post is refused while the queue is at its quota, and the destroy discards the messages posted
+     * to the window that filled it. The timer's procedure cancels it in whichever pump dispatches its WM_TIMER,
+     * this library's or an embedder's; a thread that retrieves no message again keeps it until the thread ends.
+     * The condition of the pumps of gwin_run_loop and EnterNestedEventLoop, so a displaced toolkit's loops end
+     * with its own window. A second toolkit window created on the same thread takes over; destroying the first
+     * one then changes nothing here. Per thread, no lock; DllMain never reads it.
+     */
+    static bool ThreadHasToolkitWindow();
 
     /*
      * Runs action->Do() on the toolkit thread and returns once it has returned: true when it ran, false when
@@ -131,11 +148,14 @@ public:
     /*
      * The one teardown of the publication, safe to call twice: the WM_NCDESTROY arm passes its own window
      * (threadId 0), DllMain passes NULL and the ending thread's id. Inside the exclusive side of the publication
-     * lock it compares the published HWND, or thread id, with the argument and changes nothing on a mismatch, so
-     * the teardown of a toolkit that is no longer published leaves the one published since alone. On a match it
-     * clears the HWND, the thread id and pInstance and detaches the whole pending list - the WM_NCDESTROY caller
-     * also drops the preference types a sink kept (glass_prefs_discard_deferred) - and after the release it
-     * completes every detached record as not run. Returns whether it matched.
+     * lock it compares the published HWND, or thread id, with the argument. On a match it clears the HWND, the
+     * thread id and pInstance and detaches the whole pending list - the records still queued for a displaced
+     * toolkit whose window lives on included - and the WM_NCDESTROY caller also drops the preference types a
+     * sink kept (glass_prefs_discard_deferred). On a mismatch it leaves the publication and the kept types
+     * alone, so the teardown of a toolkit that is no longer published leaves the one published since running;
+     * the WM_NCDESTROY caller then detaches only the records queued for its own window, and the thread-end
+     * caller detaches nothing. After the release it completes every detached record as not run. Returns
+     * whether it matched.
      * DllMain calls it holding the loader lock, after the thread's FLS callbacks and glass.dll's own TLS
      * callbacks have run, so this path uses only the two atomics, pInstance, GetCurrentThreadId, the two SRW
      * locks, InterlockedExchange and SetEvent: no user32, no library load, no Java, no glass-win crate, no CRT,
@@ -144,9 +164,10 @@ public:
      * Not covered:
      *   - TerminateThread on the toolkit thread: no DLL_THREAD_DETACH arrives, the publication stays;
      *   - a shared holder that never releases: the thread end then waits for ever, holding the loader lock;
-     *   - a toolkit replaced by a second gwin_app_create without teardown: its pending records wait for the
-     *     replacing toolkit's rundown, its thread still reads the shared pInstance unguarded, and the pending
-     *     list is matched by pointer only;
+     *   - a toolkit displaced by a second gwin_app_create whose thread ends without destroying its window: its
+     *     pending records wait for the rundown of the toolkit published then;
+     *   - a displaced toolkit's thread still reads the shared pInstance unguarded (ExecAction's toolkit-thread
+     *     path, ArmPreferencesTimer, GetPreferencesHandle);
      *   - on the thread-end path the ended thread's Glass windows and views leak with their Java registry
      *     entries, and their classes stay registered;
      *   - on the WM_QUIT path the publication stays live from gwin_run_loop's return until the thread has ended.

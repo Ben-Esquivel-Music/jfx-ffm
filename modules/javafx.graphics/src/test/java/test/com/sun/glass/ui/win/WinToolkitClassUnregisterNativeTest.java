@@ -31,6 +31,7 @@ import com.sun.glass.ui.win.WinGlassNativeShim.ClassLog;
 import com.sun.glass.ui.win.WinGlassNativeShim.LoggedClass;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -71,8 +72,14 @@ import static test.com.sun.glass.ui.win.WinNativeToolkit.hex;
  * action, which unregisters the window's class while the toolkit window's stays registered until
  * {@code gwin_terminate_loop}.
  * <p>
- * Every count of posts leaves out the preference sinks' posts, which a WinRT event can add at any time. The last test
- * puts one inside its counted close, by invoking a preference sink on the toolkit thread just before it.
+ * The last test calls {@code gwin_terminate_loop} inside the window's destroy, from the window table's destroy slot
+ * while {@code gwin_window_close} runs: the toolkit drains the recorded classes before the closing window records its
+ * own, and nothing is published to run the unregistering action the window's destructor posts afterwards, so
+ * {@code gwin_window_close} has to unregister that class itself before it returns.
+ * <p>
+ * Every count of posts leaves out the preference sinks' posts, which a WinRT event can add at any time. The
+ * ordinary-path test puts one inside its counted close, by invoking a preference sink on the toolkit thread just
+ * before it.
  */
 @EnabledOnOs(OS.WINDOWS)
 public class WinToolkitClassUnregisterNativeTest {
@@ -327,6 +334,79 @@ public class WinToolkitClassUnregisterNativeTest {
         }
         out.put("loop.returned", Boolean.toString(toolkit.awaitLoopReturn(WAIT_MILLIS)));
         recordClassLog(out, "outer", WinGlassNativeShim.classLog());
+        recordUser32Resolved(out);
+        toolkit.releaseAndAwaitEnd(WAIT_MILLIS);
+    }
+
+    /*
+     * A terminate inside the window's destroy: the window records its class only after the toolkit has drained.
+     */
+
+    @Test
+    @Timeout(120)
+    public void terminateInsideTheWindowsDestroyCallbackLeavesNoClassRegisteredOnceTheCloseReturns() {
+        WinGlassChildJvm.Run run = WinGlassChildJvm.run(WinToolkitClassUnregisterNativeTest.class,
+                "terminatedInsideTheDestroyCallback");
+        System.out.println("terminated inside the destroy callback: " + run.values());
+        assertNotEquals("0x0", run.value("window.hwnd"), "no window was created: " + run.describe());
+        assertEquals("0", run.value("close.post"), run.describe());
+        assertEquals("true", run.value("close.ran"), run.describe());
+        assertEquals("1", run.value("destroy.calls"),
+                "the destroy slot did not run exactly once inside gwin_window_close: " + run.describe());
+        assertEquals(Long.toString(WINDOW_ID), run.value("destroy.windowId"), run.describe());
+        assertEquals("WinNativeToolkit", run.value("destroy.thread"),
+                "the destroy slot did not run on the toolkit thread: " + run.describe());
+        assertEquals("[]", run.value("destroy.failures"), run.describe());
+        assertEquals("0x0,0", run.value("slot.published"),
+                "gwin_terminate_loop inside the destroy slot left the toolkit published: " + run.describe());
+        assertClasses(run, "slot", false, true);
+        assertEquals("true", run.value("close.result"), run.describe());
+        assertClasses(run, "after", false);
+        assertEquals("0x0,0", run.value("after.published"), run.describe());
+        assertEquals("true", run.value("loop.returned"), run.describe());
+        assertClasses(run, "outer", false);
+        assertEquals("1", run.value("user32Resolved"), run.describe());
+    }
+
+    /**
+     * Runs in {@link WinGlassChild}. A posted runnable closes the window with {@code gwin_window_close}; the window
+     * table's destroy slot, inside that close, calls {@code gwin_terminate_loop} and reads the class log: the toolkit
+     * window's class is unregistered there and the closing window's still registered, because the window records its
+     * class only at its {@code WM_NCDESTROY}, after the toolkit has drained the recorded classes and when nothing is
+     * published to run the unregistering action its destructor posts. The class log after the close says whether
+     * {@code gwin_window_close} unregistered it itself.
+     */
+    static void terminatedInsideTheDestroyCallback(Map<String, String> out) {
+        AtomicInteger destroyCalls = new AtomicInteger();
+        WinGlassNativeShim.installWindowDestroyTable(windowId -> {
+            destroyCalls.incrementAndGet();
+            out.put("destroy.windowId", Long.toString(windowId));
+            out.put("destroy.thread", Thread.currentThread().getName());
+            WinGlassNativeShim.toolkitTerminateLoop();
+            recordClassLog(out, "slot", WinGlassNativeShim.classLog());
+            long[] published = WinGlassNativeShim.publication();
+            out.put("slot.published", hex(published[0]) + "," + published[1]);
+        });
+        WinGlassNativeShim.observe(true);
+        WinNativeToolkit toolkit = WinNativeToolkit.start();
+        long window = createWindow(out, toolkit);
+        if (window == 0) {
+            toolkit.terminate();
+        } else {
+            CountDownLatch closed = new CountDownLatch(1);
+            out.put("close.post", Integer.toString(toolkit.invokeLater(() -> {
+                out.put("close.result", Boolean.toString(WinGlassNativeShim.glassWindowClose(window)));
+                recordClassLog(out, "after", WinGlassNativeShim.classLog());
+                long[] published = WinGlassNativeShim.publication();
+                out.put("after.published", hex(published[0]) + "," + published[1]);
+                closed.countDown();
+            })));
+            out.put("close.ran", Boolean.toString(WinNativeToolkit.await(closed, WAIT_MILLIS)));
+        }
+        out.put("loop.returned", Boolean.toString(toolkit.awaitLoopReturn(WAIT_MILLIS)));
+        out.put("destroy.calls", Integer.toString(destroyCalls.get()));
+        recordClassLog(out, "outer", WinGlassNativeShim.classLog());
+        out.put("destroy.failures", WinGlassNativeShim.windowDestroyFailures().toString());
         recordUser32Resolved(out);
         toolkit.releaseAndAwaitEnd(WAIT_MILLIS);
     }
