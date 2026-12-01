@@ -123,16 +123,36 @@ public:
 
     /*
      * Whether the toolkit window the calling thread created last still exists: set in that window's
-     * WM_CREATE arm, cleared in its WM_NCDESTROY arm, which also sets a one-shot thread timer so that a loop
-     * waiting in GetMessage, when the window is destroyed inside a sent message, returns and checks again. A timer,
-     * not a post: a post is refused while the queue is at its quota, and the destroy discards the messages posted
-     * to the window that filled it. The timer's procedure cancels it in whichever pump dispatches its WM_TIMER,
-     * this library's or an embedder's; a thread that retrieves no message again keeps it until the thread ends.
+     * WM_CREATE arm, cleared in its WM_NCDESTROY arm, which also sets the loop wake timer, a thread timer, unless
+     * one is running, so that the Glass pumps waiting in GetMessage, when the window is destroyed inside a sent
+     * message, return and check again. A timer, not a post: a post is refused while the queue is at its quota,
+     * and the destroy discards the messages posted to the window that filled it. One WM_TIMER wakes one
+     * retrieval, so while a Glass pump (PumpScope) of the thread is on the stack the timer keeps coming every
+     * period, whichever pump dispatches it, and the PumpScope of the outermost Glass pump cancels it when that
+     * pump ends. With no Glass pump on the stack its procedure cancels it at the first WM_TIMER a pump
+     * dispatches, so an embedder's pump retrieves it once; a thread that retrieves no message again keeps it
+     * until the thread ends. A toolkit window created on the thread again also lets the procedure cancel it.
      * The condition of the pumps of gwin_run_loop and EnterNestedEventLoop, so a displaced toolkit's loops end
      * with its own window. A second toolkit window created on the same thread takes over; destroying the first
      * one then changes nothing here. Per thread, no lock; DllMain never reads it.
      */
     static bool ThreadHasToolkitWindow();
+
+    /*
+     * Counts one Glass pump of the calling thread - gwin_run_loop's and EnterNestedEventLoop's, nothing else -
+     * for as long as it is on the stack, so that the loop wake timer (ThreadHasToolkitWindow) runs until no
+     * Glass pump is left to wake. The destructor of the outermost one cancels a running wake timer. Per thread,
+     * no lock.
+     */
+    class PumpScope {
+    public:
+        PumpScope();
+        ~PumpScope();
+
+    private:
+        PumpScope(const PumpScope&);
+        PumpScope& operator=(const PumpScope&);
+    };
 
     /*
      * Runs action->Do() on the toolkit thread and returns once it has returned: true when it ran, false when

@@ -217,7 +217,7 @@ public class WinDisplacedToolkitNativeTest {
     /**
      * Both toolkits pump. Once B is published this thread closes A's window with a {@code WM_CLOSE}, sent or posted,
      * and posts nothing else to A's thread: a sent one is handled inside A's {@code GetMessage}, which then goes on
-     * waiting until the one-shot thread timer that A's window sets at its {@code WM_NCDESTROY} gives it a message.
+     * waiting until the thread timer that A's window sets at its {@code WM_NCDESTROY} gives it a message.
      */
     private static void displacedLoop(Map<String, String> out, boolean sent) {
         ToolkitThread a = ToolkitThread.pumping("A");

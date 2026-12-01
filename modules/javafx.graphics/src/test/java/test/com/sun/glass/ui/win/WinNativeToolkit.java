@@ -131,7 +131,7 @@ final class WinNativeToolkit {
     /**
      * Ends the toolkit through {@code gwin_invoke_and_wait} from the calling thread, which the toolkit thread handles
      * ahead of every posted message. Nothing wakes the toolkit thread here: {@code GetMessage} goes on waiting after it
-     * has handled a sent message, and the toolkit window's {@code WM_NCDESTROY} sets a one-shot thread timer whose
+     * has handled a sent message, and the toolkit window's {@code WM_NCDESTROY} sets a thread timer whose
      * {@code WM_TIMER} it then retrieves, also when its posted-message queue was full, so {@code gwin_run_loop}
      * returns by itself. The status of the {@code gwin_invoke_and_wait}.
      */

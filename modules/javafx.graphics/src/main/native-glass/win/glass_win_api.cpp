@@ -582,13 +582,18 @@ void gwin_run_loop(int64_t launchable_id)
 
     MSG msg;
     // This thread's toolkit window may be destroyed in a nested loop or inside a sent message, and the published
-    // toolkit may be another thread's (glass_win_api.h, step 3).
+    // toolkit may be another thread's (glass_win_api.h, step 3). The pump is a counted Glass pump: while the thread has
+    // no toolkit window, the loop wake timer the destroy sets keeps running until it has ended, and its PumpScope
+    // cancels it then when no Glass pump is below it.
     // Note that we leave the WM_QUIT message on the queue but who cares?
     // After each dispatch: the preference types a WinRT sink kept because its post failed.
-    while (GlassApplication::ThreadHasToolkitWindow() && ::GetMessage(&msg, NULL, 0, 0) > 0) {
-        ::TranslateMessage(&msg);
-        ::DispatchMessage(&msg);
-        glass_prefs_run_deferred();
+    {
+        GlassApplication::PumpScope pump;
+        while (GlassApplication::ThreadHasToolkitWindow() && ::GetMessage(&msg, NULL, 0, 0) > 0) {
+            ::TranslateMessage(&msg);
+            ::DispatchMessage(&msg);
+            glass_prefs_run_deferred();
+        }
     }
 
     if (GlassApplication::GetAccessibilityCount() > 0 && !IS_WIN8) {

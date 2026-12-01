@@ -77,6 +77,14 @@ PendingAction *s_pendingHead = NULL;
  */
 __declspec(thread) HWND s_threadToolkitWindow = NULL;
 
+/*
+ * The Glass pumps of this thread on its stack - gwin_run_loop's and EnterNestedEventLoop's, each counted by a
+ * GlassApplication::PumpScope - and the id of this thread's running loop wake timer, 0 when none (the
+ * WM_NCDESTROY arm sets it). Both are read and written only on their own thread; DllMain reads neither.
+ */
+__declspec(thread) int s_threadGlassPumps = 0;
+__declspec(thread) UINT_PTR s_threadLoopWakeTimer = 0;
+
 void LinkPending(PendingAction *record)
 {
     ::AcquireSRWLockExclusive(&s_pendingLock);
@@ -199,12 +207,24 @@ void SetPreferencesTimer(HWND hWnd)
 }
 
 /*
- * The procedure of the one-shot thread timer the toolkit window's WM_NCDESTROY arm sets. Any pump of the thread may
- * dispatch it, this library's or an embedder's, so it only cancels the timer: no Java, no lock, no instance.
+ * The procedure of the loop wake timer, the thread timer the toolkit window's WM_NCDESTROY arm sets. Any pump of
+ * the thread may dispatch it - a Glass pump, a modal loop of the system, an embedder's - so it reads the
+ * thread-locals and at most cancels the timer: no Java, no lock, no instance, no allocation.
+ * One WM_TIMER wakes one retrieval, and while a Glass pump of this thread is on the stack the retrieval below the
+ * one that dispatched this may be that pump's GetMessage, so the timer is left running and comes due again one
+ * period later; the PumpScope of the outermost Glass pump cancels it when that pump ends. With no Glass pump on
+ * the stack (an embedder's pump: it retrieves the WM_TIMER once), or once the thread has a toolkit window again,
+ * which its pumps follow instead, it is cancelled here.
  */
-VOID CALLBACK CancelLoopWakeTimer(HWND, UINT, UINT_PTR idEvent, DWORD)
+VOID CALLBACK CancelLoopWakeTimerUnlessAPumpWaits(HWND, UINT, UINT_PTR idEvent, DWORD)
 {
+    if (s_threadGlassPumps != 0 && s_threadToolkitWindow == NULL) {
+        return;
+    }
     ::KillTimer(NULL, idEvent);
+    if (idEvent == s_threadLoopWakeTimer) {
+        s_threadLoopWakeTimer = 0;
+    }
 }
 
 } // namespace
@@ -292,17 +312,23 @@ LRESULT GlassApplication::WindowProc(UINT msg, WPARAM wParam, LPARAM lParam)
             // and every cross-thread call still queued; one that names a window created since is left alone, and
             // only the calls queued for this window are released. Their actions will not run.
             // The loops of this thread end with this window (ThreadHasToolkitWindow). A window destroyed inside a
-            // sent message leaves GetMessage waiting for a posted one, so a one-shot thread timer wakes it: its
-            // WM_TIMER is generated once nothing else is queued, and its procedure cancels it. Not a posted
-            // message: a post is refused while the queue is at its quota, and when messages posted to this window
-            // fill it, the destroy discards them and GetMessage waits on an empty queue. A failed SetTimer leaves
-            // the loop to end at its next message. A window this thread created since owns the loops instead, and
-            // nothing is cleared or set for this one.
+            // sent message leaves GetMessage waiting for a posted one, possibly in several Glass pumps nested on
+            // this thread's stack, so the loop wake timer wakes them: its WM_TIMER is generated once nothing else
+            // is queued, and while the thread has no toolkit window it keeps coming every period until the outermost
+            // Glass pump has ended, whose PumpScope cancels it; with no Glass pump on the stack its procedure cancels
+            // it at its first WM_TIMER (CancelLoopWakeTimerUnlessAPumpWaits). One running timer serves every pump, so
+            // none is set while one runs. Not a posted message: a post is refused while the queue is at its quota, and
+            // when messages posted to this window fill it, the destroy discards them and GetMessage waits on an empty
+            // queue. A failed SetTimer keeps no id and leaves the loops to end at their next message. A window this
+            // thread created since owns the loops instead, and nothing is cleared or set for this one.
             // This object is deleted in BaseWnd::StaticWindowProc.
             RetirePublication(GetHWND(), 0);
             if (s_threadToolkitWindow == GetHWND()) {
                 s_threadToolkitWindow = NULL;
-                ::SetTimer(NULL, 0, USER_TIMER_MINIMUM, CancelLoopWakeTimer);
+                if (s_threadLoopWakeTimer == 0) {
+                    s_threadLoopWakeTimer = ::SetTimer(NULL, 0, USER_TIMER_MINIMUM,
+                                                       CancelLoopWakeTimerUnlessAPumpWaits);
+                }
             }
             STRACE(_T("GlassApplication: destroyed."));
             return 0;
@@ -642,20 +668,25 @@ void glass_prefs_stderr(const char* text) noexcept
  * The loop's return value is not this library's business: it never left Java, and WinApplication
  * holds it itself and stores it before calling gwin_leave_nested_event_loop. After each dispatch it
  * delivers the preference types a sink kept, as gwin_run_loop's pump does. Like that pump it ends with this
- * thread's toolkit window, not with the published one, which can be another thread's.
+ * thread's toolkit window, not with the published one, which can be another thread's, and it is a counted Glass
+ * pump (PumpScope): the loop wake timer keeps running while the thread has no toolkit window and it, or a Glass pump
+ * below it, is on the stack.
  */
 void GlassApplication::EnterNestedEventLoop()
 {
     sm_shouldLeaveNestedLoop = false;
 
-    MSG msg;
-    while (GlassApplication::ThreadHasToolkitWindow()
-            && !sm_shouldLeaveNestedLoop
-            && ::GetMessage(&msg, NULL, 0, 0) > 0)
     {
-        ::TranslateMessage(&msg);
-        ::DispatchMessage(&msg);
-        glass_prefs_run_deferred();
+        PumpScope pump;
+        MSG msg;
+        while (GlassApplication::ThreadHasToolkitWindow()
+                && !sm_shouldLeaveNestedLoop
+                && ::GetMessage(&msg, NULL, 0, 0) > 0)
+        {
+            ::TranslateMessage(&msg);
+            ::DispatchMessage(&msg);
+            glass_prefs_run_deferred();
+        }
     }
 
     sm_shouldLeaveNestedLoop = false;
@@ -665,6 +696,19 @@ void GlassApplication::EnterNestedEventLoop()
 bool GlassApplication::ThreadHasToolkitWindow()
 {
     return s_threadToolkitWindow != NULL;
+}
+
+GlassApplication::PumpScope::PumpScope()
+{
+    ++s_threadGlassPumps;
+}
+
+GlassApplication::PumpScope::~PumpScope()
+{
+    if (--s_threadGlassPumps == 0 && s_threadLoopWakeTimer != 0) {
+        ::KillTimer(NULL, s_threadLoopWakeTimer);
+        s_threadLoopWakeTimer = 0;
+    }
 }
 
 /* static */

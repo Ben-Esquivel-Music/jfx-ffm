@@ -762,17 +762,20 @@ GLASS_WIN_EXPORT void* gwin_app_create(void);
  *      thread displaced ends with its own window, while after a second call on the same thread it follows
  *      the later window, and a call on a thread with no toolkit window returns at once, also while
  *      another thread's toolkit is published. The window the loop follows, destroyed inside a message sent to
- *      this thread (a cross-thread gwin_invoke_and_wait whose runnable terminates, a sent WM_CLOSE), sets a one-shot
- *      thread timer from its WM_NCDESTROY arm, so a GetMessage waiting here returns - a message still
- *      queued, else the timer's WM_TIMER - and the pump ends. A timer and not a posted message: a post is
- *      refused while the queue is at its quota, and the destroy discards the messages posted to the window
- *      that filled it, which would leave GetMessage waiting on an empty queue. The timer's procedure
- *      cancels it in whichever pump dispatches its WM_TIMER, this one or an embedder's; when the pump ended
- *      without retrieving it, the timer stays until a pump of this thread dispatches it or the thread
- *      ends. The JNI body had no glass_prefs_run_deferred step: it delivers the preference types a WinRT
- *      sink kept because its post failed (see GwinPrefsCallbacks THREAD), and does nothing else. A
- *      WM_QUIT ends the pump with the toolkit still published; it stays published until the window is
- *      destroyed or this thread ends (gwin_app_create).
+ *      this thread (a cross-thread gwin_invoke_and_wait whose runnable terminates, a sent WM_CLOSE), sets the loop wake
+ *      timer, a thread timer, from its WM_NCDESTROY arm unless it is running, so a GetMessage waiting here returns - a
+ *      message still queued, else the timer's WM_TIMER - and the pump ends. A timer and not a posted message: a post is
+ *      refused while the queue is at its quota, and the destroy discards the messages posted to the window that filled
+ *      it, which would leave GetMessage waiting on an empty queue. This pump and gwin_enter_nested_event_loop's are the
+ *      Glass pumps of the thread, each counted while it is on the stack (GlassApplication::PumpScope); one WM_TIMER
+ *      wakes one retrieval, so while the thread has no toolkit window and a Glass pump is on the stack the timer keeps
+ *      coming every period, whichever pump dispatches it - a nested loop, a modal loop of the system or an embedder's
+ *      pump run inside a message handled here - and the outermost Glass pump, normally this one, cancels it when it
+ *      ends, so step 4's GetMessage is not answered by it. With no Glass pump on the stack (an embedder's pump after
+ *      the toolkit window is gone) the timer's procedure cancels it at the first WM_TIMER, which that pump retrieves
+ *      once. The JNI body had no glass_prefs_run_deferred step: it delivers the preference types a WinRT sink kept
+ *      because its post failed (see GwinPrefsCallbacks THREAD), and does nothing else. A WM_QUIT ends the pump with the
+ *      toolkit still published; it stays published until the window is destroyed or this thread ends (gwin_app_create).
  *   4. the Windows 7 + Narrator workaround: if GetAccessibilityCount() > 0 && !IS_WIN8, one more
  *      SetTimer(NULL, NULL, 1000, NULL) / GetMessage / KillTimer round. Unreachable on Windows 10+;
  *      carried over anyway.
@@ -819,8 +822,11 @@ GLASS_WIN_EXPORT void gwin_terminate_loop(void);
  * pump while (ThreadHasToolkitWindow() && !sm_shouldLeaveNestedLoop && GetMessage(...) > 0), delivering
  * after each DispatchMessage the preference types a WinRT sink kept, as gwin_run_loop's pump does;
  * sm_shouldLeaveNestedLoop = false again on the way out. Like that pump (step 3 there) it ends with this
- * thread's toolkit window, also one destroyed inside a sent message (step 3's timer), where the JNI read
- * GetInstance().
+ * thread's toolkit window, also one destroyed inside a sent message (step 3's loop wake timer), where the JNI
+ * read GetInstance(). It is a counted Glass pump too (GlassApplication::PumpScope): while the thread has no toolkit
+ * window and it or a Glass pump below it is on the stack the wake timer keeps running, also after a pump inside it that
+ * is not Glass's has dispatched a WM_TIMER of it, and when it is the outermost Glass pump it cancels the timer as it
+ * ends.
  * The RETURN VALUE is not part of this ABI: it never left Java in the first place and WinApplication
  * holds it now. Toolkit thread only.
  * BLOCKS and dispatches, so it upcalls re-entrantly. NEVER critical.
