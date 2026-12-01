@@ -1754,7 +1754,7 @@ ${export_count} exports of ${library} (target ${target}) */\n{\n    global:\n   
         endif()
     endforeach()
     # The headers' export lines are counted as lines, under #if too, so a library can export fewer of them (glass.dll:
-    # 123 lines, 97 exports in the release build), and on Windows and macOS other names as well
+    # 134 lines, 97 exports in the release build), and on Windows and macOS other names as well
     message(STATUS "${library} (${target}): slice ${SLICE_SLICE} from the ${crate_name} crate, "
         "${rust_text} in Rust; ${export_count} export lines in its headers${details}")
 endfunction()

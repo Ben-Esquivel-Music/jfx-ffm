@@ -48,10 +48,13 @@ SRWLOCK GlassApplication::sm_publicationLock = SRWLOCK_INIT;
 /*
  * The pending list of ExecAction's cross-thread path. A caller on another thread builds a record on its
  * own stack and links it here, inside the shared side of the publication lock, before it sends
- * WM_DO_ACTION_NOTIFY naming it. The toolkit window procedure unlinks the record it is handed and runs it;
- * the WM_NCDESTROY arm unlinks whatever is left after the publication is cleared. Neither touches a record
- * after SetEvent: the caller's frame may be gone by then. s_pendingLock guards only the list and is never
- * held across a call out of this library.
+ * WM_DO_ACTION_NOTIFY naming it; the record names the toolkit window it was sent to. That window's procedure
+ * unlinks the record it is handed and runs it. RetirePublication, inside the exclusive side, detaches whatever
+ * is left when it retires the publication, or only the records of the window being destroyed when that window
+ * is no longer the published one - a toolkit a second gwin_app_create displaced - and completes them after the
+ * release. Neither touches a record after SetEvent: the caller's frame may be gone by then. s_pendingLock
+ * guards only the list, is taken after the publication lock when both are held, and is never held across a
+ * call out of this library.
  */
 namespace {
 
@@ -59,6 +62,7 @@ enum PendingState { PENDING_QUEUED = 0, PENDING_DONE = 1, PENDING_NOT_RUN = 2 };
 
 struct PendingAction {
     Action *action;
+    HWND target;           // the toolkit window its WM_DO_ACTION_NOTIFY was sent to
     HANDLE done;           // manual reset, set exactly once
     volatile LONG state;   // PendingState, written before done is set
     PendingAction *next;
@@ -66,6 +70,20 @@ struct PendingAction {
 
 SRWLOCK s_pendingLock = SRWLOCK_INIT;
 PendingAction *s_pendingHead = NULL;
+
+/*
+ * The toolkit window this thread created last, until that window is destroyed: written only by the WM_CREATE
+ * arm of a toolkit window and the WM_NCDESTROY arm of the window it names (GlassApplication::ThreadHasToolkitWindow).
+ */
+__declspec(thread) HWND s_threadToolkitWindow = NULL;
+
+/*
+ * The Glass pumps of this thread on its stack - gwin_run_loop's and EnterNestedEventLoop's, each counted by a
+ * GlassApplication::PumpScope - and the id of this thread's running loop wake timer, 0 when none (the
+ * WM_NCDESTROY arm sets it). Both are read and written only on their own thread; DllMain reads neither.
+ */
+__declspec(thread) int s_threadGlassPumps = 0;
+__declspec(thread) UINT_PTR s_threadLoopWakeTimer = 0;
 
 void LinkPending(PendingAction *record)
 {
@@ -75,13 +93,17 @@ void LinkPending(PendingAction *record)
     ::ReleaseSRWLockExclusive(&s_pendingLock);
 }
 
-/* Unlinks `candidate` when it is in the list. Compares pointers only: an unknown value is never read. */
-bool UnlinkPending(const void *candidate)
+/*
+ * Unlinks `candidate` when it is in the list with `target` as its window. Only records in the list are read, so
+ * an unknown value is never dereferenced, and a window never takes a record queued for another window that
+ * happens to sit at the same stack address.
+ */
+bool UnlinkPending(const void *candidate, HWND target)
 {
     bool found = false;
     ::AcquireSRWLockExclusive(&s_pendingLock);
     for (PendingAction **link = &s_pendingHead; *link != NULL; link = &(*link)->next) {
-        if (*link == candidate) {
+        if (*link == candidate && (*link)->target == target) {
             *link = (*link)->next;
             found = true;
             break;
@@ -98,6 +120,26 @@ PendingAction *DetachAllPending()
     s_pendingHead = NULL;
     ::ReleaseSRWLockExclusive(&s_pendingLock);
     return head;
+}
+
+/* Unlinks every record whose target is `target` and returns them as one chain; the caller completes them. */
+PendingAction *DetachPendingFor(HWND target)
+{
+    PendingAction *detached = NULL;
+    ::AcquireSRWLockExclusive(&s_pendingLock);
+    PendingAction **link = &s_pendingHead;
+    while (*link != NULL) {
+        PendingAction *record = *link;
+        if (record->target == target) {
+            *link = record->next;
+            record->next = detached;
+            detached = record;
+        } else {
+            link = &record->next;
+        }
+    }
+    ::ReleaseSRWLockExclusive(&s_pendingLock);
+    return detached;
 }
 
 /* Marks an unlinked record and releases its caller; the record is not touched afterwards. */
@@ -164,6 +206,27 @@ void SetPreferencesTimer(HWND hWnd)
     }
 }
 
+/*
+ * The procedure of the loop wake timer, the thread timer the toolkit window's WM_NCDESTROY arm sets. Any pump of
+ * the thread may dispatch it - a Glass pump, a modal loop of the system, an embedder's - so it reads the
+ * thread-locals and at most cancels the timer: no Java, no lock, no instance, no allocation.
+ * One WM_TIMER wakes one retrieval, and while a Glass pump of this thread is on the stack the retrieval below the
+ * one that dispatched this may be that pump's GetMessage, so the timer is left running and comes due again one
+ * period later; the PumpScope of the outermost Glass pump cancels it when that pump ends. With no Glass pump on
+ * the stack (an embedder's pump: it retrieves the WM_TIMER once), or once the thread has a toolkit window again,
+ * which its pumps follow instead, it is cancelled here.
+ */
+VOID CALLBACK CancelLoopWakeTimerUnlessAPumpWaits(HWND, UINT, UINT_PTR idEvent, DWORD)
+{
+    if (s_threadGlassPumps != 0 && s_threadToolkitWindow == NULL) {
+        return;
+    }
+    ::KillTimer(NULL, idEvent);
+    if (idEvent == s_threadLoopWakeTimer) {
+        s_threadLoopWakeTimer = 0;
+    }
+}
+
 } // namespace
 
 /*
@@ -212,7 +275,7 @@ LRESULT GlassApplication::WindowProc(UINT msg, WPARAM wParam, LPARAM lParam)
             // first, so the rundown can no longer release its caller and only this arm can: `completion` does
             // when Do() returns and also when it leaves by an exception, which keeps propagating (the caller
             // then answers that the action did not run).
-            if (UnlinkPending((const void *)wParam)) {
+            if (UnlinkPending((const void *)wParam, GetHWND())) {
                 PendingAction *record = (PendingAction *)wParam;
                 PendingCompletion completion = { record, PENDING_NOT_RUN };
                 record->action->Do();
@@ -220,16 +283,20 @@ LRESULT GlassApplication::WindowProc(UINT msg, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         case WM_CREATE:
-            // Published with no lock held. Only this window procedure writes the publication, and only the
-            // clearing in WM_NCDESTROY needs the exclusive side. The value replaced here is NULL or, when
-            // gwin_app_create is called again, the toolkit window of the earlier instance, whose WM_NCDESTROY
-            // has not run, so a guarded post or send that loaded it still reaches a window that exists.
+            // Published under the exclusive side (the contract at sm_publicationLock), so a thread end that
+            // compares its id under the guard finds either the earlier publication whole or this one whole. The
+            // value replaced is NULL or, when gwin_app_create is called again, the toolkit window of the earlier
+            // instance, whose WM_NCDESTROY has not run.
             // Preference types a sink kept under an earlier toolkit window are dropped before this one is
             // published (post_preferences_changed in the glass-win crate's prefs.rs).
             glass_prefs_discard_deferred();
+            ::AcquireSRWLockExclusive(&sm_publicationLock);
             pInstance = this;
-            sm_toolkitThreadId.store(m_mainThreadId);
             sm_toolkitHwnd.store(GetHWND());
+            GwinTestCreateGatePoint();
+            sm_toolkitThreadId.store(m_mainThreadId);
+            ::ReleaseSRWLockExclusive(&sm_publicationLock);
+            s_threadToolkitWindow = GetHWND();
             STRACE(_T("GlassApplication: created."));
             break;
         case WM_DESTROY:
@@ -239,18 +306,30 @@ LRESULT GlassApplication::WindowProc(UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case WM_NCDESTROY:
             // The handle still names this window while its procedure handles this message, so it cannot
-            // go to another window before the exclusive section below has ended. Every guarded post or
-            // send that loaded it has finished by then, and every later one loads NULL. Then drop the
-            // preference types a sink kept for this window, which is never dispatched to again, and run down
-            // the cross-thread calls still queued: their actions will not run.
-            ::AcquireSRWLockExclusive(&sm_publicationLock);
-            sm_toolkitHwnd.store(NULL);
-            sm_toolkitThreadId.store(0);
-            ::ReleaseSRWLockExclusive(&sm_publicationLock);
-            glass_prefs_discard_deferred();
-            // pInstance is deleted in BaseWnd::StaticWindowProc
-            pInstance = NULL;
-            RunDownPendingActions();
+            // go to another window before RetirePublication's exclusive section has ended. Every guarded post
+            // or send that loaded it has finished by then and, when it is retired, every later one loads NULL.
+            // A publication that still names this window is retired, with the preference types a sink kept for it
+            // and every cross-thread call still queued; one that names a window created since is left alone, and
+            // only the calls queued for this window are released. Their actions will not run.
+            // The loops of this thread end with this window (ThreadHasToolkitWindow). A window destroyed inside a
+            // sent message leaves GetMessage waiting for a posted one, possibly in several Glass pumps nested on
+            // this thread's stack, so the loop wake timer wakes them: its WM_TIMER is generated once nothing else
+            // is queued, and while the thread has no toolkit window it keeps coming every period until the outermost
+            // Glass pump has ended, whose PumpScope cancels it; with no Glass pump on the stack its procedure cancels
+            // it at its first WM_TIMER (CancelLoopWakeTimerUnlessAPumpWaits). One running timer serves every pump, so
+            // none is set while one runs. Not a posted message: a post is refused while the queue is at its quota, and
+            // when messages posted to this window fill it, the destroy discards them and GetMessage waits on an empty
+            // queue. A failed SetTimer keeps no id and leaves the loops to end at their next message. A window this
+            // thread created since owns the loops instead, and nothing is cleared or set for this one.
+            // This object is deleted in BaseWnd::StaticWindowProc.
+            RetirePublication(GetHWND(), 0);
+            if (s_threadToolkitWindow == GetHWND()) {
+                s_threadToolkitWindow = NULL;
+                if (s_threadLoopWakeTimer == 0) {
+                    s_threadLoopWakeTimer = ::SetTimer(NULL, 0, USER_TIMER_MINIMUM,
+                                                       CancelLoopWakeTimerUnlessAPumpWaits);
+                }
+            }
             STRACE(_T("GlassApplication: destroyed."));
             return 0;
         case WM_CHANGECBCHAIN:
@@ -375,9 +454,10 @@ bool GlassApplication::ExecAction(Action *action)
         return ExecActionFromOtherThread(action);
     }
 
-    // The toolkit thread, the only writer of the publication: nothing races here. No guard either - the
-    // action may end the toolkit, and WM_NCDESTROY would wait for a lock this thread holds. SendMessage
-    // calls the window procedure inline, as it always did.
+    // The toolkit thread, the only one that retires the publication naming it (its WM_NCDESTROY, its end):
+    // nothing else retires it (a second gwin_app_create can still replace it; see RetirePublication). No guard
+    // either - the action may end the toolkit, and WM_NCDESTROY would wait for a lock this thread holds.
+    // SendMessage calls the window procedure inline, as it always did.
     if (pInstance == NULL) {
         return false;
     }
@@ -401,6 +481,7 @@ bool GlassApplication::ExecActionFromOtherThread(Action *action)
 {
     PendingAction record;
     record.action = action;
+    record.target = NULL;
     record.state = PENDING_QUEUED;
     record.next = NULL;
     record.done = ::CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -412,12 +493,14 @@ bool GlassApplication::ExecActionFromOtherThread(Action *action)
     ::AcquireSRWLockShared(&sm_publicationLock);
     HWND hWnd = sm_toolkitHwnd.load();
     if (hWnd != NULL) {
+        record.target = hWnd;
         LinkPending(&record);
         GwinTestCountCall(GWIN_TEST_COUNTER_NOTIFY, hWnd);
         if (::SendNotifyMessage(hWnd, WM_DO_ACTION_NOTIFY, (WPARAM)&record, (LPARAM)0)) {
             queued = true;
+            GwinTestCount(GWIN_TEST_COUNTER_ACTION_QUEUED);
         } else {
-            UnlinkPending(&record);   // still inside the section, so the rundown never sees it
+            UnlinkPending(&record, hWnd);   // still inside the section, so the rundown never sees it
         }
     }
     ::ReleaseSRWLockShared(&sm_publicationLock);
@@ -434,18 +517,43 @@ bool GlassApplication::ExecActionFromOtherThread(Action *action)
 /*
  * static
  *
- * The WM_NCDESTROY arm's rundown, after the publication is cleared: no new record can be linked any more,
- * and every linked one has its message queued but not yet handled. A running record is not in the list;
+ * The list is detached inside the exclusive section: once the publication is clear no record can be linked
+ * for this toolkit, and a rundown of the shared list after the release could refuse a record linked for a
+ * toolkit published since. An unmatched window retirement detaches the records of that window in the same
+ * section: its handle still names it during its WM_NCDESTROY, and no record can be linked for it any more,
+ * because a sender loads the published HWND inside the shared side and this window is no longer published.
+ * Every detached record has its message queued but not yet handled; a running record is not in the list, and
  * the WM_DO_ACTION_NOTIFY arm releases its caller when Do() returns or leaves by an exception.
  */
-void GlassApplication::RunDownPendingActions()
+bool GlassApplication::RetirePublication(HWND window, DWORD threadId)
 {
-    PendingAction *record = DetachAllPending();
-    while (record != NULL) {
-        PendingAction *next = record->next;
-        CompletePending(record, PENDING_NOT_RUN);
-        record = next;
+    bool matched = false;
+    PendingAction *detached = NULL;
+    ::AcquireSRWLockExclusive(&sm_publicationLock);
+    if (window != NULL) {
+        matched = sm_toolkitHwnd.load() == window;
+    } else {
+        matched = threadId != 0 && sm_toolkitThreadId.load() == threadId;
     }
+    if (matched) {
+        sm_toolkitHwnd.store(NULL);
+        sm_toolkitThreadId.store(0);
+        pInstance = NULL;
+        if (window != NULL) {
+            glass_prefs_discard_deferred();
+        }
+        detached = DetachAllPending();
+    } else if (window != NULL) {
+        detached = DetachPendingFor(window);
+    }
+    ::ReleaseSRWLockExclusive(&sm_publicationLock);
+
+    while (detached != NULL) {
+        PendingAction *next = detached->next;
+        CompletePending(detached, PENDING_NOT_RUN);
+        detached = next;
+    }
+    return matched;
 }
 
 /* static */
@@ -464,6 +572,8 @@ bool GlassApplication::PostToToolkit(UINT msg, WPARAM wParam, LPARAM lParam, boo
         GwinTestCountCall(GWIN_TEST_COUNTER_POST, hWnd);
         if (msg == WM_PREFERENCES_CHANGED) {
             GwinTestCount(GWIN_TEST_COUNTER_PREFS_POST);
+        } else {
+            GwinTestCount(GWIN_TEST_COUNTER_NON_PREFS_POST);
         }
         posted = ::PostMessage(hWnd, msg, wParam, lParam) != FALSE;
     } else if (msg == WM_PREFERENCES_CHANGED) {
@@ -493,9 +603,10 @@ void GlassApplication::ExecActionLater(Action *action)
 void GlassApplication::ArmPreferencesTimer()
 {
     if (sm_toolkitThreadId.load() == ::GetCurrentThreadId()) {
-        // A sink the OS invoked on the toolkit thread, the only writer of the publication: no guard. Never
-        // SendNotifyMessage on this thread: it would run the window procedure inline, inside the shared
-        // section that WM_NCDESTROY takes exclusively.
+        // A sink the OS invoked on the toolkit thread, the only one that retires the publication naming it:
+        // nothing else retires it (a second gwin_app_create can still replace it; see RetirePublication), so no
+        // guard. Never SendNotifyMessage on this thread: it would run the window procedure inline, inside the
+        // shared section that WM_NCDESTROY takes exclusively.
         if (pInstance != NULL) {
             SetPreferencesTimer(pInstance->GetHWND());
         }
@@ -556,23 +667,48 @@ void glass_prefs_stderr(const char* text) noexcept
  * The pump itself, with no JVM in it: glass_win_api.h's gwin_enter_nested_event_loop forwards here.
  * The loop's return value is not this library's business: it never left Java, and WinApplication
  * holds it itself and stores it before calling gwin_leave_nested_event_loop. After each dispatch it
- * delivers the preference types a sink kept, as gwin_run_loop's pump does.
+ * delivers the preference types a sink kept, as gwin_run_loop's pump does. Like that pump it ends with this
+ * thread's toolkit window, not with the published one, which can be another thread's, and it is a counted Glass
+ * pump (PumpScope): the loop wake timer keeps running while the thread has no toolkit window and it, or a Glass pump
+ * below it, is on the stack.
  */
 void GlassApplication::EnterNestedEventLoop()
 {
     sm_shouldLeaveNestedLoop = false;
 
-    MSG msg;
-    while (GlassApplication::GetInstance()
-            && !sm_shouldLeaveNestedLoop
-            && ::GetMessage(&msg, NULL, 0, 0) > 0)
     {
-        ::TranslateMessage(&msg);
-        ::DispatchMessage(&msg);
-        glass_prefs_run_deferred();
+        PumpScope pump;
+        MSG msg;
+        while (GlassApplication::ThreadHasToolkitWindow()
+                && !sm_shouldLeaveNestedLoop
+                && ::GetMessage(&msg, NULL, 0, 0) > 0)
+        {
+            ::TranslateMessage(&msg);
+            ::DispatchMessage(&msg);
+            glass_prefs_run_deferred();
+        }
     }
 
     sm_shouldLeaveNestedLoop = false;
+}
+
+/* static */
+bool GlassApplication::ThreadHasToolkitWindow()
+{
+    return s_threadToolkitWindow != NULL;
+}
+
+GlassApplication::PumpScope::PumpScope()
+{
+    ++s_threadGlassPumps;
+}
+
+GlassApplication::PumpScope::~PumpScope()
+{
+    if (--s_threadGlassPumps == 0 && s_threadLoopWakeTimer != 0) {
+        ::KillTimer(NULL, s_threadLoopWakeTimer);
+        s_threadLoopWakeTimer = 0;
+    }
 }
 
 /* static */
@@ -602,7 +738,25 @@ ULONG GlassApplication::GetAccessibilityCount()
 }
 
 /*
- * No DllMain here, deliberately: the one that stored the module handle for the cursor code was dead. The CRT's
- * default DllMain calls DisableThreadLibraryCalls, which is ignored for a DLL with static TLS, as this one is;
- * nothing here consumes thread attach/detach notifications either way - do not re-add a DllMain.
+ * glass.dll's DllMain, which the CRT's entry point calls for every reason. Only DLL_THREAD_DETACH is acted on: it
+ * comes on the exiting thread at every clean thread end, also for a thread that predates the load, and not at
+ * TerminateThread, process exit or FreeLibrary. When the ending thread is the published toolkit thread - the
+ * SWT-embedded thread, or one whose gwin_run_loop a WM_QUIT ended - the system frees the toolkit window without
+ * WM_NCDESTROY (the window was measured to still exist during the notification), so the publication is retired
+ * here. The notification comes for every thread of the process, so the common path is one lock-free compare.
+ * DisableThreadLibraryCalls is never called: it does nothing for a DLL with static TLS, as this one is, and this
+ * definition keeps the CRT's default DllMain, which called it, out of the link.
  */
+extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
+{
+    if (reason != DLL_THREAD_DETACH) {
+        return TRUE;
+    }
+    const DWORD self = ::GetCurrentThreadId();
+    if (GlassApplication::GetMainThreadId() != self) {
+        return TRUE;
+    }
+    GwinTestCount(GWIN_TEST_COUNTER_DLLMAIN_RETIRE);
+    GlassApplication::RetirePublication(NULL, self);
+    return TRUE;
+}

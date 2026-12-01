@@ -27,6 +27,8 @@ package test.com.sun.glass.ui.win;
 
 import com.sun.glass.ui.win.WinGlassNativeShim;
 import com.sun.glass.ui.win.WinGlassNativeShim.PumpedMessage;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,8 +42,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * The thread creates the toolkit window ({@code gwin_app_create}) and a window of the embedder's own, a message-only
  * {@code STATIC} window, then waits for {@link #releasePump} before it retrieves its first message, so that its
  * posted-message queue can be filled first. Released, it runs the action handed to {@link #releasePump}, if any, and
- * pumps until {@link #stopAndAwaitEnd} sets its stop flag. Then it ends the toolkit as an embedder's shutdown would:
- * {@code gwin_terminate_loop} destroys the toolkit window, and it destroys its own window. Without a release within
+ * pumps until {@link #stopAndAwaitEnd} sets its stop flag, also once the toolkit window is gone, as an embedder's
+ * loop outlives JavaFX. Then it ends the toolkit as an embedder's shutdown would: {@code gwin_terminate_loop} destroys
+ * the toolkit window, if it still exists, and it destroys its own window. Without a release within
  * {@link #RELEASE_MILLIS} it ends the same way without pumping.
  */
 final class WinExternalPumpToolkit {
@@ -52,11 +55,19 @@ final class WinExternalPumpToolkit {
     /** The text of the embedder's window. */
     private static final String EMBEDDER_WINDOW_TEXT = "embedder";
 
+    /**
+     * A message the pump retrieved that names no window - a thread message, or the {@code WM_TIMER} of a thread
+     * timer - with the {@link System#nanoTime} at which its dispatch had returned.
+     */
+    record ThreadMessage(long nanos, int message, long wparam) {
+    }
+
     private final Thread thread;
     private final CountDownLatch created = new CountDownLatch(1);
     private final CountDownLatch released = new CountDownLatch(1);
     private final AtomicLong messages = new AtomicLong();
     private final AtomicLong toolkitTimers = new AtomicLong();
+    private final List<ThreadMessage> threadMessages = new CopyOnWriteArrayList<>();
     private volatile Runnable beforePump;
     private volatile boolean stop;
     private volatile boolean pumped;
@@ -114,7 +125,9 @@ final class WinExternalPumpToolkit {
                 return;
             }
             messages.incrementAndGet();
-            if (message.hwnd() == hwnd && message.message() == WinGlassNativeShim.WM_TIMER) {
+            if (message.hwnd() == 0) {
+                threadMessages.add(new ThreadMessage(System.nanoTime(), message.message(), message.wparam()));
+            } else if (message.hwnd() == hwnd && message.message() == WinGlassNativeShim.WM_TIMER) {
                 toolkitTimers.incrementAndGet();
             }
         }
@@ -133,6 +146,11 @@ final class WinExternalPumpToolkit {
     /** The toolkit thread. */
     Thread thread() {
         return thread;
+    }
+
+    /** The {@code GetCurrentThreadId} of the toolkit thread, for {@link WinGlassNativeShim#wakeThread}. */
+    int nativeThreadId() {
+        return nativeThreadId;
     }
 
     /** {@link #releasePump(Runnable)} with no action. */
@@ -175,6 +193,11 @@ final class WinExternalPumpToolkit {
     /** How many of them were a {@code WM_TIMER} for the toolkit window. */
     long toolkitTimers() {
         return toolkitTimers.get();
+    }
+
+    /** The messages with no window the pump retrieved so far, in the order it retrieved them. */
+    List<ThreadMessage> threadMessages() {
+        return List.copyOf(threadMessages);
     }
 
     /** Whether the toolkit thread destroyed the embedder's window at the end. */

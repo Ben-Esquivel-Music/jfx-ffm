@@ -4631,19 +4631,23 @@ public final class WinGlassNativeShim {
     }
 
     /*
-     * The toolkit window, its posts and sends, the preference sinks and the IME composition path: the seventeen
-     * shim-only hooks of the last section of glass_win_api.h, the two scheduling exports again for their raw
-     * statuses (the facade discards gwin_invoke_and_wait's and turns gwin_invoke_later's into a boolean), and the
-     * queue query and the message pump those hooks leave to the test.
+     * The toolkit window, its posts and sends, the preference sinks, the IME composition path, the toolkit thread's
+     * end and the window classes: the twenty-eight shim-only hooks of the last section of glass_win_api.h, the two
+     * scheduling exports again for their raw statuses (the facade discards gwin_invoke_and_wait's and turns
+     * gwin_invoke_later's into a boolean), and the queue query, the message pump and the window calls those hooks
+     * leave to the test.
      */
 
-    /** The seventeen hooks of the last section of {@code glass_win_api.h}, in its declaration order. */
+    /** The twenty-eight hooks of the last section of {@code glass_win_api.h}, in its declaration order. */
     public static final List<String> TOOLKIT_HOOK_NAMES = List.of("gwin_test_observe", "gwin_test_counter",
             "gwin_test_publication", "gwin_test_event_log", "gwin_test_park_arm", "gwin_test_park_wait",
             "gwin_test_park_release", "gwin_test_send_action_notify", "gwin_test_peek_private_messages",
             "gwin_test_decoy_start", "gwin_test_decoy_hunt", "gwin_test_decoy_messages", "gwin_test_decoy_stop",
             "gwin_test_prefs_capture", "gwin_test_prefs_invoke", "gwin_test_prefs_delegate_calls",
-            "gwin_test_ime_composition");
+            "gwin_test_ime_composition", "gwin_test_thread_capture", "gwin_test_thread_wait", "gwin_test_post_quit",
+            "gwin_test_create_gate_arm", "gwin_test_create_gate_wait", "gwin_test_create_gate_release",
+            "gwin_test_go_wait", "gwin_test_go_and_release", "gwin_test_fiber_start", "gwin_test_fiber_step",
+            "gwin_test_class_log");
 
     /** {@code gwin_test_counter} indices, {@code enum GwinTestCounter}. */
     public static final int COUNTER_POST = 0;
@@ -4659,9 +4663,23 @@ public final class WinGlassNativeShim {
     public static final int COUNTER_PREFS_DEFERRED = 10;
     public static final int COUNTER_PREFS_DEFERRED_RUN = 11;
     public static final int COUNTER_PREFS_WAKE_TIMER = 12;
+    public static final int COUNTER_DLLMAIN_RETIRE = 13;
+    public static final int COUNTER_USER32_RESOLVED = 14;
+    public static final int COUNTER_NON_PREFS_POST = 15;
+    public static final int COUNTER_ACTION_QUEUED = 16;
 
     /** {@code GWIN_TEST_COUNTER_COUNT}: how many counters there are, the first index the library does not know. */
-    public static final int COUNTER_COUNT = 13;
+    public static final int COUNTER_COUNT = 17;
+
+    /** {@code enum GwinTestGate}: the gate whose holder {@link #goAndRelease} releases. */
+    public static final int GATE_PARK = 0;
+    public static final int GATE_CREATE = 1;
+
+    /** {@code GWIN_TEST_CLASS_NAME_CHARS}: the UTF-16 code units of one {@code gwin_test_class_log} name slot. */
+    public static final int CLASS_NAME_CHARS = 256;
+
+    /** {@code WM_CLOSE} of {@code winuser.h}. */
+    public static final int WM_CLOSE = 0x0010;
 
     /** {@code gwin_test_event_log} codes, {@code enum GwinTestEvent}. */
     public static final int EVENT_REMOVE_AUTO_HIDE = 1;
@@ -4735,8 +4753,44 @@ public final class WinGlassNativeShim {
     }
 
     /**
+     * A thread's handle as {@code gwin_test_thread_capture} or {@code gwin_test_fiber_start} handed it out - valid
+     * after the thread has ended, signaled then, never closed by the hooks - and the thread's id, the {@code DWORD}
+     * zero-extended as {@link #publication()} reports it, so that an id at or above 2^31 compares equal.
+     */
+    public record CapturedThread(long handle, long threadId) {
+    }
+
+    /**
+     * What {@code gwin_test_go_and_release} returned and its ten answers ({@code out10}): [0] a thread was in
+     * {@code gwin_test_go_wait} when go was set, [1] the {@link #COUNTER_DLLMAIN_RETIRE} counter before go, [2] it
+     * moved within {@code enter_ms}, [3] the milliseconds that took, [4] the handle was signaled during the hold (1,
+     * 0, -1 for a failed wait), [5] the gate still held a thread before the release, [6] the gate's self-releases
+     * since its last arm, [7] as [4] for the wait after the release, [8] the milliseconds of that wait, [9] the
+     * counter at the end. The answers are -1 where the hook wrote nothing.
+     */
+    public record GoAndRelease(int status, List<Long> answers) {
+    }
+
+    /**
+     * What {@code gwin_test_fiber_step} returned (1 when the stage was reached) and its nine answers
+     * ({@code out9}): [0] the stage now; [1], [2] {@code ConvertThreadToFiber} (1 succeeded, 0 failed, -1 not
+     * reached) and its Win32 error; [3], [4] the same for {@code CreateFiber}; [5] the HWND {@code gwin_app_create}
+     * returned; [6], [7] as [1], [2] for {@code ConvertFiberToThread}; [8] the pauses that ended by themselves.
+     */
+    public record FiberStep(int result, List<Long> answers) {
+    }
+
+    /** One window class {@code gwin_test_class_log} recorded, and whether it is still registered. */
+    public record LoggedClass(String name, boolean registered) {
+    }
+
+    /** How many window classes {@code gwin_test_class_log} recorded in all, and the first of them. */
+    public record ClassLog(int total, List<LoggedClass> classes) {
+    }
+
+    /**
      * The hooks of {@link #TOOLKIT_HOOK_NAMES} this {@code glass.dll} does not export, in that order: none for the
-     * test build, all seventeen for the release build, which has had no {@code gwin_test_*} export since ABI 7
+     * test build, all twenty-eight for the release build, which has had no {@code gwin_test_*} export since ABI 7
      * (US-068), and for a library built before they existed. Loads the library. A test that calls none of them runs
      * on either build; calling a missing one throws {@link UnsatisfiedLinkError} ({@link #testBuildRequired}).
      */
@@ -4978,9 +5032,261 @@ public final class WinGlassNativeShim {
     }
 
     /**
+     * {@code gwin_test_thread_capture}: a real handle of the calling thread, which stays valid after the thread has
+     * ended and is signaled then. The hooks never close it.
+     */
+    public static CapturedThread threadCapture() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(JAVA_LONG, 2);
+            int status = (int) ToolkitHooks.require(ToolkitHooks.THREAD_CAPTURE, "gwin_test_thread_capture")
+                    .invokeExact(out);
+            requireHookOk(status, "gwin_test_thread_capture");
+            return new CapturedThread(out.getAtIndex(JAVA_LONG, 0), out.getAtIndex(JAVA_LONG, 1));
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_thread_capture", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_thread_wait(handle, timeoutMillis)}: 1 when the thread of a captured handle has ended, 0 when
+     * it had not at the timeout (0..30000), {@code GWIN_ERR_INVALID_ARG} for a 0 handle, a timeout out of range or a
+     * failed wait. Takes no lock and loads nothing.
+     */
+    public static int threadWait(long handle, int timeoutMillis) {
+        try {
+            return (int) ToolkitHooks.require(ToolkitHooks.THREAD_WAIT, "gwin_test_thread_wait")
+                    .invokeExact(MemorySegment.ofAddress(handle), timeoutMillis);
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_thread_wait", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_post_quit}: {@code PostThreadMessageW(published thread id, WM_QUIT, 0, 0)}. {@code GWIN_OK},
+     * {@code GWIN_ERR_NO_TOOLKIT} when no thread id is published, or {@code PostThreadMessageW}'s Win32 error.
+     */
+    public static int postQuit() {
+        try {
+            return (int) ToolkitHooks.require(ToolkitHooks.POST_QUIT, "gwin_test_post_quit").invokeExact();
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_post_quit", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_create_gate_arm(on)}. {@code true} arms the one-shot gate for the calling thread, whose next
+     * toolkit {@code WM_CREATE} stops inside the exclusive side of the publication lock between the HWND store and
+     * the thread-id store: {@code GWIN_OK}, or {@code GWIN_ERR_INVALID_ARG} while a thread is parked. {@code false}
+     * disarms and releases a parked thread, and answers how often the gate released itself (20 s cap) since the
+     * last arm.
+     */
+    public static int createGateArm(boolean on) {
+        try {
+            return (int) ToolkitHooks.require(ToolkitHooks.CREATE_GATE_ARM, "gwin_test_create_gate_arm")
+                    .invokeExact(on ? 1 : 0);
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_create_gate_arm", t);
+        }
+    }
+
+    /** {@code gwin_test_create_gate_wait}: whether a thread is parked at the gate now or parks within the time. */
+    public static boolean createGateWait(int timeoutMillis) {
+        try {
+            return (int) ToolkitHooks.require(ToolkitHooks.CREATE_GATE_WAIT, "gwin_test_create_gate_wait")
+                    .invokeExact(timeoutMillis) == 1;
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_create_gate_wait", t);
+        }
+    }
+
+    /** {@code gwin_test_create_gate_release}: {@code GWIN_OK}, or {@code GWIN_ERR_INVALID_ARG} when none is parked. */
+    public static int createGateRelease() {
+        try {
+            return (int) ToolkitHooks.require(ToolkitHooks.CREATE_GATE_RELEASE, "gwin_test_create_gate_release")
+                    .invokeExact();
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_create_gate_release", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_go_wait(timeoutMillis)}, on the thread that is to end: blocks natively until
+     * {@link #goAndRelease} sets go (1) or for the timeout (0..30000; 0). {@code GWIN_ERR_INVALID_ARG} for a timeout
+     * out of range or a failed wait.
+     */
+    public static int goWait(int timeoutMillis) {
+        try {
+            return (int) ToolkitHooks.require(ToolkitHooks.GO_WAIT, "gwin_test_go_wait").invokeExact(timeoutMillis);
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_go_wait", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_go_and_release(handle, gate, enterMillis, holdMillis, timeoutMillis, out10)}: in one downcall,
+     * sets go for the thread of the captured {@code handle}, waits up to {@code enterMillis} (0..10000) until the
+     * {@link #COUNTER_DLLMAIN_RETIRE} counter moves, waits {@code holdMillis} (0..5000) on the handle, records whether
+     * {@code gate} ({@link #GATE_PARK} or {@link #GATE_CREATE}) still holds a thread, disarms and releases it, and
+     * waits up to {@code timeoutMillis} (0..15000) on the handle again. Takes no lock of the library and loads and
+     * starts nothing; it allocates nothing either, except that a first call with valid arguments creates the hooks'
+     * kernel events - both gates', go's and the fiber sequence's - when no earlier hook did ({@link #parkWait} and
+     * {@link #createGateWait} create them, with a timeout of 0 too). Invalid arguments - a 0 handle among them -
+     * answer {@code GWIN_ERR_INVALID_ARG} before that, with nothing done, which makes such a call the warm-up of this
+     * binding.
+     */
+    public static GoAndRelease goAndRelease(long handle, int gate, int enterMillis, int holdMillis, int timeoutMillis) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(JAVA_LONG, 10);
+            out.fill((byte) 0xFF);
+            int status = (int) ToolkitHooks.require(ToolkitHooks.GO_AND_RELEASE, "gwin_test_go_and_release")
+                    .invokeExact(MemorySegment.ofAddress(handle), gate, enterMillis, holdMillis, timeoutMillis, out);
+            return new GoAndRelease(status, longs(out));
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_go_and_release", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_fiber_start}: starts the native thread of the fiber sequence, which never calls into Java and
+     * retrieves no message. Its handle is signaled once it has ended and is never closed by the hooks.
+     */
+    public static CapturedThread fiberStart() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(JAVA_LONG, 2);
+            int status = (int) ToolkitHooks.require(ToolkitHooks.FIBER_START, "gwin_test_fiber_start")
+                    .invokeExact(out);
+            requireHookOk(status, "gwin_test_fiber_start");
+            return new CapturedThread(out.getAtIndex(JAVA_LONG, 0), out.getAtIndex(JAVA_LONG, 1));
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_fiber_start", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_fiber_step(stage, timeoutMillis, out9)}: waits up to {@code timeoutMillis} (0..15000) until
+     * the fiber thread has reached {@code stage} - 1 paused after {@code DeleteFiber}, 2 paused after
+     * {@code ConvertFiberToThread}, 3 returning - ending each pause before it once.
+     */
+    public static FiberStep fiberStep(int stage, int timeoutMillis) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(JAVA_LONG, 9);
+            out.fill((byte) 0xFF);
+            int result = (int) ToolkitHooks.require(ToolkitHooks.FIBER_STEP, "gwin_test_fiber_step")
+                    .invokeExact(stage, timeoutMillis, out);
+            return new FiberStep(result, longs(out));
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_fiber_step", t);
+        }
+    }
+
+    /**
+     * {@code gwin_test_class_log}: the window classes {@code BaseWnd::Create} registered since {@code observe(true)},
+     * in registration order (32 are kept), each with whether {@code GetClassInfoExW(GetModuleHandle(NULL), name)}
+     * still finds it.
+     */
+    public static ClassLog classLog() {
+        try (Arena arena = Arena.ofConfined()) {
+            int capacity = 32;
+            MemorySegment names = arena.allocate(JAVA_CHAR, (long) capacity * CLASS_NAME_CHARS);
+            MemorySegment registered = arena.allocate(JAVA_INT, capacity);
+            int total = (int) ToolkitHooks.require(ToolkitHooks.CLASS_LOG, "gwin_test_class_log")
+                    .invokeExact(names, registered, capacity);
+            requireCount(total, "gwin_test_class_log");
+            List<LoggedClass> classes = new ArrayList<>();
+            for (int i = 0; i < Math.min(total, capacity); i++) {
+                MemorySegment slot = names.asSlice((long) i * CLASS_NAME_CHARS * JAVA_CHAR.byteSize(),
+                        CLASS_NAME_CHARS * JAVA_CHAR.byteSize());
+                classes.add(new LoggedClass(WinCallSupport.codeUnitsToNul(slot),
+                        registered.getAtIndex(JAVA_INT, i) != 0));
+            }
+            return new ClassLog(total, List.copyOf(classes));
+        } catch (Throwable t) {
+            throw hookFailure("gwin_test_class_log", t);
+        }
+    }
+
+    /**
+     * {@code gwin_window_create(NULL, NULL, TITLED, windowId)}: a Glass window of the {@code TITLED} style on monitor
+     * 0, created on the toolkit thread ({@code ExecAction}). Its HWND, or 0. Nothing registers {@code windowId}: a
+     * window table, if one is installed, receives it unchanged.
+     */
+    public static long glassWindowCreate(long windowId) {
+        return WinGlassNative.windowCreate(0L, 0L, Window.TITLED, windowId);
+    }
+
+    /**
+     * {@code gwin_window_close(hwnd)}: {@code GlassWindow::Close} and {@code DestroyWindow} on the toolkit thread;
+     * whether {@code DestroyWindow} succeeded.
+     */
+    public static boolean glassWindowClose(long hwnd) {
+        return WinGlassNative.windowClose(hwnd);
+    }
+
+    /**
+     * Installs a {@code GwinWindowCallbacks} table whose {@code notify_close} hands its window id to
+     * {@code onClose} on the thread of the {@code WM_CLOSE}, and whose other slots are {@code NULL}, which the
+     * library replaces with no-ops. A throwable {@code onClose} lets escape is kept in {@link #windowCloseFailures()}
+     * instead of ending the JVM. Before the window exists; nothing puts the production table back.
+     */
+    public static synchronized void installWindowCloseTable(Consumer<Long> onClose) {
+        WindowSlotTables.onClose = onClose;
+        WindowSlotTables.install("notify_close", WindowSlotTables.CLOSE_STUB);
+    }
+
+    /** What escaped the {@code onClose} of {@link #installWindowCloseTable}, in order. */
+    public static List<Throwable> windowCloseFailures() {
+        return List.copyOf(WindowSlotTables.CLOSE_FAILURES);
+    }
+
+    /**
+     * Installs a {@code GwinWindowCallbacks} table whose {@code notify_destroy} hands its window id to
+     * {@code onDestroy} on the thread of the {@code WM_DESTROY}, and whose other slots are {@code NULL}, which the
+     * library replaces with no-ops. A throwable {@code onDestroy} lets escape is kept in
+     * {@link #windowDestroyFailures()} instead of ending the JVM. Before the window exists; nothing puts the
+     * production table back.
+     */
+    public static synchronized void installWindowDestroyTable(Consumer<Long> onDestroy) {
+        WindowSlotTables.onDestroy = onDestroy;
+        WindowSlotTables.install("notify_destroy", WindowSlotTables.DESTROY_STUB);
+    }
+
+    /** What escaped the {@code onDestroy} of {@link #installWindowDestroyTable}, in order. */
+    public static List<Throwable> windowDestroyFailures() {
+        return List.copyOf(WindowSlotTables.DESTROY_FAILURES);
+    }
+
+    /** {@code gwin_app_set_callbacks(NULL, NULL)}: clears the application callback table; its status. */
+    public static int clearApplicationTable() {
+        try {
+            return (int) ToolkitDriver.APP_SET_CALLBACKS.invokeExact(MemorySegment.NULL, MemorySegment.NULL);
+        } catch (Throwable t) {
+            throw hookFailure("gwin_app_set_callbacks", t);
+        }
+    }
+
+    /** {@code user32!IsWindow(hwnd)}: whether the handle names an existing window. */
+    public static boolean isWindow(long hwnd) {
+        try {
+            return (int) ToolkitDriver.IS_WINDOW.invokeExact(MemorySegment.ofAddress(hwnd)) != 0;
+        } catch (Throwable t) {
+            throw hookFailure("IsWindow", t);
+        }
+    }
+
+    private static List<Long> longs(MemorySegment out) {
+        List<Long> values = new ArrayList<>();
+        for (long value : out.toArray(JAVA_LONG)) {
+            values.add(value);
+        }
+        return List.copyOf(values);
+    }
+
+    /**
      * Creates the Glass toolkit window on the calling thread, which becomes the toolkit thread: installs the
      * application callback table (idempotent) and calls {@code gwin_app_create}. One toolkit at a time: another only
-     * once the earlier toolkit window is destroyed and its {@code gwin_run_loop} has returned, on any thread.
+     * once the earlier toolkit window is destroyed and its {@code gwin_run_loop} has returned, on any thread - unless
+     * the test is about a toolkit that a second {@code gwin_app_create} displaces, as
+     * {@code WinDisplacedToolkitNativeTest} is.
      *
      * @return the toolkit HWND, or 0 when no window resulted
      */
@@ -4991,10 +5297,18 @@ public final class WinGlassNativeShim {
 
     /**
      * {@code gwin_run_loop} on the toolkit thread: runs {@code launchable} (none for {@code null}) and pumps until
-     * the toolkit window is gone.
+     * the toolkit window of the calling thread is gone.
      */
     public static void toolkitRunLoop(Runnable launchable) {
         WinGlassNative.runLoop(launchable);
+    }
+
+    /**
+     * {@code gwin_enter_nested_event_loop} on the toolkit thread: pumps until {@code gwin_leave_nested_event_loop}
+     * or until the toolkit window of the calling thread is gone.
+     */
+    public static void toolkitEnterNestedEventLoop() {
+        WinGlassNative.enterNestedEventLoop();
     }
 
     /** {@code gwin_terminate_loop}: {@code DestroyWindow} on the toolkit window. Toolkit thread only. */
@@ -5251,7 +5565,7 @@ public final class WinGlassNativeShim {
     }
 
     /**
-     * The seventeen hooks, each bound on its own: a symbol the library does not export leaves its handle
+     * The twenty-eight hooks, each bound on its own: a symbol the library does not export leaves its handle
      * {@code null} and its name in {@link #MISSING}, so this holder initializes on a build without them - the
      * release build among them since ABI 7 (US-068).
      */
@@ -5293,6 +5607,25 @@ public final class WinGlassNativeShim {
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
         static final MethodHandle IME_COMPOSITION = bind("gwin_test_ime_composition",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, JAVA_LONG, JAVA_INT, ADDRESS));
+        static final MethodHandle THREAD_CAPTURE = bind("gwin_test_thread_capture",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        static final MethodHandle THREAD_WAIT = bind("gwin_test_thread_wait",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        static final MethodHandle POST_QUIT = bind("gwin_test_post_quit", FunctionDescriptor.of(JAVA_INT));
+        static final MethodHandle CREATE_GATE_ARM = bind("gwin_test_create_gate_arm",
+                FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle CREATE_GATE_WAIT = bind("gwin_test_create_gate_wait",
+                FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle CREATE_GATE_RELEASE = bind("gwin_test_create_gate_release",
+                FunctionDescriptor.of(JAVA_INT));
+        static final MethodHandle GO_WAIT = bind("gwin_test_go_wait", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle GO_AND_RELEASE = bind("gwin_test_go_and_release",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS));
+        static final MethodHandle FIBER_START = bind("gwin_test_fiber_start", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        static final MethodHandle FIBER_STEP = bind("gwin_test_fiber_step",
+                FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS));
+        static final MethodHandle CLASS_LOG = bind("gwin_test_class_log",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
 
         static final List<String> MISSING = List.copyOf(MISSING_NAMES);
 
@@ -5370,9 +5703,10 @@ public final class WinGlassNativeShim {
 
     /**
      * The production exports a toolkit scenario needs with their statuses, the preferences installer for the
-     * recording table, and the OS calls: {@code GetQueueStatus}, {@code GetCurrentThreadId},
-     * {@code PostThreadMessageW} and the three of {@link #pumpOneMessage}. Binds no hook, so a test that uses only
-     * this holder runs on a {@code glass.dll} without them.
+     * recording table, the clearing of the application table, and the OS calls: {@code GetQueueStatus},
+     * {@code GetCurrentThreadId}, {@code PostThreadMessageW}, {@code IsWindow} and the three of
+     * {@link #pumpOneMessage}. Binds no hook, so a test that uses only this holder runs on a {@code glass.dll}
+     * without them.
      */
     private static final class ToolkitDriver {
 
@@ -5388,6 +5722,10 @@ public final class WinGlassNativeShim {
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
         static final MethodHandle PREFS_SET_CALLBACKS = bindGlass("gwin_prefs_set_callbacks",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        static final MethodHandle APP_SET_CALLBACKS = bindGlass("gwin_app_set_callbacks",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        static final MethodHandle IS_WINDOW = bindSystem("user32.dll", "IsWindow",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS));
         static final MethodHandle GET_QUEUE_STATUS = bindSystem("user32.dll", "GetQueueStatus",
                 FunctionDescriptor.of(JAVA_INT, JAVA_INT));
         static final MethodHandle GET_CURRENT_THREAD_ID = bindSystem("kernel32.dll", "GetCurrentThreadId",
@@ -5463,6 +5801,85 @@ public final class WinGlassNativeShim {
                 return LINKER.upcallStub(target, PREFS_CHANGED_FD, Arena.global());
             } catch (ReflectiveOperationException e) {
                 throw new AssertionError("no recording target recordPreferencesChanged", e);
+            }
+        }
+    }
+
+    /**
+     * The window tables of {@link #installWindowCloseTable} and {@link #installWindowDestroyTable}: their installer
+     * and their two stubs, built once in {@link Arena#global()} because the library keeps the pointer for the life of
+     * the process.
+     */
+    private static final class WindowSlotTables {
+
+        static {
+            WinGlassNative.ensureLoaded();
+        }
+
+        private static final Linker LINKER = Linker.nativeLinker();
+
+        static final MethodHandle SET_WINDOW_CALLBACKS = bindGlass("gwin_window_set_callbacks",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS));
+
+        static final List<Throwable> CLOSE_FAILURES = new CopyOnWriteArrayList<>();
+        static final List<Throwable> DESTROY_FAILURES = new CopyOnWriteArrayList<>();
+
+        static volatile Consumer<Long> onClose;
+        static volatile Consumer<Long> onDestroy;
+
+        static final MemorySegment CLOSE_STUB = stub("notifyClose", WinWindowCallbacks.WINDOW_NOTIFY_CLOSE_FD);
+        static final MemorySegment DESTROY_STUB = stub("notifyDestroy", WinWindowCallbacks.WINDOW_NOTIFY_DESTROY_FD);
+
+        private WindowSlotTables() {
+        }
+
+        /** Installs a table whose slot {@code slot} is {@code stub} and whose other slots are {@code NULL}. */
+        static void install(String slot, MemorySegment stub) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment table = arena.allocate(WinWindowCallbacks.GWIN_WINDOW_CALLBACKS_LAYOUT);
+                table.set(ADDRESS, WinWindowCallbacks.GWIN_WINDOW_CALLBACKS_LAYOUT.byteOffset(
+                        PathElement.groupElement(slot)), stub);
+                requireHookOk((int) SET_WINDOW_CALLBACKS.invokeExact(table), "gwin_window_set_callbacks");
+            } catch (Throwable t) {
+                throw hookFailure("gwin_window_set_callbacks", t);
+            }
+        }
+
+        /** {@code notify_close}: never lets a throwable escape, which would end the JVM. */
+        static void notifyClose(long windowId) {
+            deliver(onClose, windowId, CLOSE_FAILURES);
+        }
+
+        /** {@code notify_destroy}: never lets a throwable escape, which would end the JVM. */
+        static void notifyDestroy(long windowId) {
+            deliver(onDestroy, windowId, DESTROY_FAILURES);
+        }
+
+        private static void deliver(Consumer<Long> action, long windowId, List<Throwable> failures) {
+            try {
+                if (action != null) {
+                    action.accept(windowId);
+                }
+            } catch (Throwable t) {
+                failures.add(t);
+            }
+        }
+
+        @SuppressWarnings("restricted")
+        private static MethodHandle bindGlass(String name, FunctionDescriptor fd) {
+            MemorySegment symbol = NativeLibLoader.loadedLibrariesLookup().find(name).orElseThrow(
+                    () -> new UnsatisfiedLinkError("missing native symbol: " + name + " in glass"));
+            return LINKER.downcallHandle(symbol, fd);
+        }
+
+        @SuppressWarnings("restricted")
+        private static MemorySegment stub(String targetName, FunctionDescriptor fd) {
+            try {
+                MethodHandle target = MethodHandles.lookup().findStatic(WindowSlotTables.class, targetName,
+                        fd.toMethodType());
+                return LINKER.upcallStub(target, fd, Arena.global());
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError("no target " + targetName, e);
             }
         }
     }

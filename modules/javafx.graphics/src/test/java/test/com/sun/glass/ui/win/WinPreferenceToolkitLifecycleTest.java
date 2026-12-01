@@ -57,7 +57,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *     "initialised" flag, which the teardown reset, so the second toolkit initialises WinRT again on its own thread -
  *     its thread is a single-threaded apartment after {@code gwin_app_create}, its own two sinks deliver, its queries
  *     carry the values of activated objects, and its teardown logs all six events again. Both a second toolkit on a
- *     new thread and one on the thread of the first, after that thread's {@code gwin_run_loop} has returned, work.
+ *     new thread, created once the first toolkit's thread has ended, and one on the thread of the first, after that
+ *     thread's {@code gwin_run_loop} has returned, work.
  *     The delegates {@code gwin_test_prefs_capture} kept from the first toolkit are dropped before the second is
  *     created, so a sink that delivers is one the second toolkit registered.</li>
  * </ul>
@@ -167,7 +168,14 @@ public class WinPreferenceToolkitLifecycleTest {
     @Test
     @Timeout(120)
     public void aSecondToolkitOnANewThreadInitialisesWinRtAgain() {
-        assertBothToolkitsActivated(secondOnANewThread());
+        WinGlassChildJvm.Run run = secondOnANewThread();
+        List<Executable> checks = new ArrayList<>();
+        for (String key : List.of("first.thread.ended", "second.thread.ended")) {
+            checks.add(() -> assertEquals("1", run.value(key), key + ": the toolkit's operating-system thread had not"
+                    + " ended when the scenario went on: " + run.describe()));
+        }
+        checks.add(() -> assertBothToolkitsActivated(run));
+        assertAll(checks.stream());
     }
 
     @Test
@@ -241,14 +249,20 @@ public class WinPreferenceToolkitLifecycleTest {
 
     /**
      * Runs in {@link WinGlassChild}: one toolkit, torn down, then a second one on a thread of its own, created once
-     * the delegates kept from the first are dropped.
+     * the delegates kept from the first are dropped. A Java {@code Thread.join} can return before the operating-system
+     * thread has ended, so the scenario waits on the handle of each toolkit's thread before it goes on, and the test
+     * asserts that both threads had ended.
      */
     static void createASecondToolkitOnANewThread(Map<String, String> out) {
         prepare();
         for (String prefix : List.of("first.", "second.")) {
             dropKeptDelegates();
+            AtomicLong threadHandle = new AtomicLong();
             WinSteppedToolkit toolkit = WinSteppedToolkit.start(
-                    () -> out.put(prefix + "apartment.beforeCreate", WinPreferenceDispatchTraceTest.apartment()),
+                    () -> {
+                        out.put(prefix + "apartment.beforeCreate", WinPreferenceDispatchTraceTest.apartment());
+                        threadHandle.set(WinGlassNativeShim.threadCapture().handle());
+                    },
                     () -> out.put(prefix + "apartment.afterCreate", WinPreferenceDispatchTraceTest.apartment()),
                     () -> out.put(prefix + "apartment.inLoop", WinPreferenceDispatchTraceTest.apartment()),
                     () -> out.put(prefix + "apartment.afterLoop", WinPreferenceDispatchTraceTest.apartment()));
@@ -259,6 +273,8 @@ public class WinPreferenceToolkitLifecycleTest {
             out.put(prefix + "events", events());
             WinGlassNativeShim.observe(true);
             out.put(prefix + "ended", Boolean.toString(toolkit.releaseAndAwaitEnd(WAIT_MILLIS)));
+            out.put(prefix + "thread.ended", threadHandle.get() == 0 ? "not captured"
+                    : Integer.toString(WinGlassNativeShim.threadWait(threadHandle.get(), (int) WAIT_MILLIS)));
         }
     }
 

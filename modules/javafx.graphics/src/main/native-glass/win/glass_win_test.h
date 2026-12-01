@@ -53,12 +53,17 @@ extern volatile LONG g_gwinTestObserving;
 /* gwin_test_park_arm: the id of the thread whose next guarded post parks; 0 when the gate is not armed. */
 extern volatile LONG g_gwinTestParkThread;
 
+/* gwin_test_create_gate_arm: the id of the thread whose next toolkit WM_CREATE parks; 0 when not armed. */
+extern volatile LONG g_gwinTestCreateGateThread;
+
 /* Non-NULL only on a thread inside gwin_test_ime_composition. */
 extern __declspec(thread) void* g_gwinTestImeState;
 
 void GwinTestCountSlow(int32_t which);
 void GwinTestCountCallSlow(int32_t which, HWND target);
 void GwinTestParkSlow();
+void GwinTestCreateGateSlow();
+void GwinTestRecordClassNameSlow(const wchar_t* name);
 void GwinTestLogEventSlow(int32_t code);
 void GwinTestRecordDelegateCallSlow(int32_t which);
 void GwinTestImeAllocPointSlow();
@@ -94,6 +99,26 @@ inline void GwinTestParkPoint()
     const LONG armed = g_gwinTestParkThread;
     if (armed != 0 && (DWORD) armed == ::GetCurrentThreadId()) {
         GwinTestParkSlow();
+    }
+}
+
+/*
+ * The WM_CREATE gate of gwin_test_create_gate_arm: inside the toolkit window's exclusive publication, after the
+ * HWND store and before the thread-id store. Only the armed thread stops here, once, on a kernel wait.
+ */
+inline void GwinTestCreateGatePoint()
+{
+    const LONG armed = g_gwinTestCreateGateThread;
+    if (armed != 0 && (DWORD) armed == ::GetCurrentThreadId()) {
+        GwinTestCreateGateSlow();
+    }
+}
+
+/* After each class BaseWnd::Create registered: gwin_test_class_log, while observing. */
+inline void GwinTestRecordClassName(const wchar_t* name)
+{
+    if (g_gwinTestObserving != 0) {
+        GwinTestRecordClassNameSlow(name);
     }
 }
 
@@ -158,6 +183,8 @@ inline void GwinTestImeBackstop()
 inline void GwinTestCount(int32_t) {}
 inline void GwinTestCountCall(int32_t, HWND) {}
 inline void GwinTestParkPoint() {}
+inline void GwinTestCreateGatePoint() {}
+inline void GwinTestRecordClassName(const wchar_t*) {}
 inline void GwinTestLogEvent(int32_t) {}
 inline void GwinTestRecordDelegateCall(int32_t) {}
 

@@ -27,8 +27,9 @@
  * glass_win_test.cpp - the shim-only test hooks of glass_win_api.h that belong to no single owner: the
  * counters and logs with their switch, the reads of GlassApplication's published toolkit window and
  * thread that STALE and gwin_test_publication use, the park gate, the private-message send and queue
- * peek, the decoy windows and the IME composition driver. The preference-sink hooks that need the
- * delegates, gwin_test_prefs_capture and gwin_test_prefs_invoke, are in the glass-win crate (ffi.rs), which
+ * peek, the decoy windows, the IME composition driver, and for the toolkit thread's end the thread handles,
+ * WM_QUIT, the WM_CREATE gate, go, the fiber sequence and the class log. The preference-sink hooks that need
+ * the delegates, gwin_test_prefs_capture and gwin_test_prefs_invoke, are in the glass-win crate (ffi.rs), which
  * places its probes through the three glass_prefs_test_* functions below. The probes production code carries
  * (glass_win_test.h) read only the flags written here, and nothing here runs unless a test calls a gwin_test_*
  * export.
@@ -52,6 +53,7 @@ EXTERN_C IMAGE_DOS_HEADER __ImageBase;
 
 volatile LONG g_gwinTestObserving = 0;
 volatile LONG g_gwinTestParkThread = 0;
+volatile LONG g_gwinTestCreateGateThread = 0;
 __declspec(thread) void* g_gwinTestImeState = NULL;
 
 namespace {
@@ -75,6 +77,11 @@ const LONG kDelegateCallCapacity = 256;
 SRWLOCK s_delegateCallLock = SRWLOCK_INIT;          // s_delegateCallCount and s_delegateCalls
 LONG s_delegateCallCount = 0;
 int32_t s_delegateCalls[kDelegateCallCapacity][5];
+
+const LONG kClassNameCapacity = 32;
+SRWLOCK s_classNameLock = SRWLOCK_INIT;             // s_classNameCount and s_classNames
+LONG s_classNameCount = 0;
+wchar_t s_classNames[kClassNameCapacity][GWIN_TEST_CLASS_NAME_CHARS];
 
 /* The publication GlassApplication keeps: what STALE compares with and gwin_test_publication reports. */
 HWND PublishedHwnd()
@@ -180,6 +187,21 @@ void GwinTestRecordDelegateCallSlow(int32_t which)
     ::ReleaseSRWLockExclusive(&s_delegateCallLock);
 }
 
+/* Copied by hand: nothing is called while the log's lock is held. */
+void GwinTestRecordClassNameSlow(const wchar_t* name)
+{
+    ::AcquireSRWLockExclusive(&s_classNameLock);
+    const LONG slot = ClaimLogSlot(&s_classNameCount, kClassNameCapacity);
+    if (slot >= 0) {
+        int32_t i = 0;
+        for (; i < GWIN_TEST_CLASS_NAME_CHARS - 1 && name[i] != L'\0'; ++i) {
+            s_classNames[slot][i] = name[i];
+        }
+        s_classNames[slot][i] = L'\0';
+    }
+    ::ReleaseSRWLockExclusive(&s_classNameLock);
+}
+
 /*
  * The probes of glass_win_test.h for the glass-win crate's preferences (glass_win_prefs.h): first thing in each
  * sink, the teardown events, the two deferral counters.
@@ -231,6 +253,18 @@ bool ParkEventsReady()
 /* The safety cap of a parked thread that nobody releases. */
 const DWORD kParkCapMs = 120000;
 
+/* Times a parked thread went on at the cap since the last arm, for gwin_test_go_and_release. */
+volatile LONG s_parkSelfReleases = 0;
+
+/* gwin_test_park_arm(0) and gwin_test_go_and_release. */
+void DisarmPark()
+{
+    // Releases unconditionally: a thread that claimed the gate may not have stored PARK_PARKED yet.
+    ::InterlockedExchange(&g_gwinTestParkThread, 0);
+    ::InterlockedCompareExchange(&s_parkState, PARK_IDLE, PARK_ARMED);
+    ::SetEvent(s_releaseEvent);
+}
+
 } // namespace
 
 /*
@@ -246,7 +280,9 @@ void GwinTestParkSlow()
     }
     ::InterlockedExchange(&s_parkState, PARK_PARKED);
     ::SetEvent(s_parkedEvent);
-    ::WaitForSingleObject(s_releaseEvent, kParkCapMs);
+    if (::WaitForSingleObject(s_releaseEvent, kParkCapMs) == WAIT_TIMEOUT) {
+        ::InterlockedIncrement(&s_parkSelfReleases);
+    }
     ::ResetEvent(s_parkedEvent);
     ::InterlockedExchange(&s_parkState, PARK_IDLE);
 }
@@ -508,6 +544,191 @@ void GwinTestImeBackstopSlow()
     static_cast<ImeState*>(g_gwinTestImeState)->backstops += 1;
 }
 
+/*
+ * ---- the toolkit thread's end: the WM_CREATE gate, go, the fiber sequence ----
+ */
+namespace {
+
+/*
+ * Bounds of the waits these hooks accept: a child JVM is killed after 90 s, so a test reports instead. The
+ * WM_CREATE gate's cap outlasts gwin_test_go_and_release's enter and hold waits.
+ */
+const int32_t kMaxThreadWaitMs = 30000;
+const int32_t kMaxGoWaitMs = 30000;
+const int32_t kMaxEnterMs = 10000;
+const int32_t kMaxHoldMs = 5000;
+const int32_t kMaxReleaseWaitMs = 15000;
+const int32_t kMaxFiberStepMs = 15000;
+const DWORD kCreateGateCapMs = 20000;
+const DWORD kFiberPauseCapMs = 20000;
+
+const SIZE_T kFiberStackBytes = 1024 * 1024;
+
+HANDLE s_goEvent = NULL;                // auto reset: one go releases one gwin_test_go_wait
+HANDLE s_createParkedEvent = NULL;      // manual reset: a thread is parked at the WM_CREATE gate
+HANDLE s_createReleaseEvent = NULL;     // manual reset: let it go
+HANDLE s_fiberStageEvent = NULL;        // auto reset: the fiber thread reached a new stage
+HANDLE s_fiberResumeEvent = NULL;       // auto reset: end the pause it is at
+INIT_ONCE s_endInit = INIT_ONCE_STATIC_INIT;
+
+/* Created by the first hook that needs them, never at the gate or in a pause. */
+BOOL CALLBACK InitEndEvents(PINIT_ONCE, PVOID, PVOID*)
+{
+    s_goEvent = ::CreateEventW(NULL, FALSE, FALSE, NULL);
+    s_createParkedEvent = ::CreateEventW(NULL, TRUE, FALSE, NULL);
+    s_createReleaseEvent = ::CreateEventW(NULL, TRUE, FALSE, NULL);
+    s_fiberStageEvent = ::CreateEventW(NULL, FALSE, FALSE, NULL);
+    s_fiberResumeEvent = ::CreateEventW(NULL, FALSE, FALSE, NULL);
+    return s_goEvent != NULL && s_createParkedEvent != NULL && s_createReleaseEvent != NULL
+            && s_fiberStageEvent != NULL && s_fiberResumeEvent != NULL;
+}
+
+bool EndEventsReady()
+{
+    return ::InitOnceExecuteOnce(&s_endInit, InitEndEvents, NULL, NULL) != FALSE;
+}
+
+bool InRange(int32_t value, int32_t max)
+{
+    return value >= 0 && value <= max;
+}
+
+/* A Win32 failure as a status: the last error, never 0, which would read as GWIN_OK. */
+int32_t LastErrorStatus()
+{
+    const DWORD error = ::GetLastError();
+    return error != 0 ? (int32_t) error : (int32_t) ERROR_GEN_FAILURE;
+}
+
+/* 1 when `handle` was signaled within `millis`, 0 when the wait timed out, -1 when it failed. */
+int64_t WaitResult(HANDLE handle, DWORD millis)
+{
+    const DWORD result = ::WaitForSingleObject(handle, millis);
+    if (result == WAIT_OBJECT_0) {
+        return 1;
+    }
+    return result == WAIT_TIMEOUT ? 0 : -1;
+}
+
+int64_t ReadCounter(int32_t which)
+{
+    return ::InterlockedCompareExchange64(&s_counters[which], 0, 0);
+}
+
+volatile LONG s_goWaiters = 0;
+
+enum CreateGateState { CREATE_IDLE = 0, CREATE_ARMED = 1, CREATE_PARKED = 2 };
+
+volatile LONG s_createState = CREATE_IDLE;
+volatile LONG s_createSelfReleases = 0;   // times a parked thread went on at the cap since the last arm
+
+/* gwin_test_create_gate_arm(0) and gwin_test_go_and_release; also releases a thread that has claimed the gate. */
+void DisarmCreateGate()
+{
+    ::InterlockedExchange(&g_gwinTestCreateGateThread, 0);
+    ::InterlockedCompareExchange(&s_createState, CREATE_IDLE, CREATE_ARMED);
+    ::SetEvent(s_createReleaseEvent);
+}
+
+enum FiberStage { FIBER_STARTED = 0, FIBER_DELETED = 1, FIBER_CONVERTED = 2, FIBER_RETURNING = 3 };
+
+/* gwin_test_fiber_step's out9[1..7], in that order. */
+enum FiberResult {
+    FIBER_TO_FIBER = 0,
+    FIBER_TO_FIBER_ERROR = 1,
+    FIBER_CREATE = 2,
+    FIBER_CREATE_ERROR = 3,
+    FIBER_APP = 4,
+    FIBER_TO_THREAD = 5,
+    FIBER_TO_THREAD_ERROR = 6,
+    FIBER_RESULT_COUNT = 7
+};
+
+HANDLE s_fiberThread = NULL;
+volatile LONG s_fiberStage = FIBER_STARTED;
+volatile LONG s_fiberEndedPause = 0;      // the last pause gwin_test_fiber_step ended
+volatile LONG s_fiberSelfReleases = 0;
+volatile LONG64 s_fiberResults[FIBER_RESULT_COUNT];
+
+void SetFiberResult(int index, int64_t value)
+{
+    ::InterlockedExchange64(&s_fiberResults[index], value);
+}
+
+/* A step's outcome at `index` (1 succeeded, 0 failed) and its Win32 error at index + 1; reads the error first. */
+void SetFiberStep(int index, bool succeeded)
+{
+    const DWORD error = succeeded ? 0 : ::GetLastError();
+    SetFiberResult(index, succeeded ? 1 : 0);
+    SetFiberResult(index + 1, (int64_t) error);
+}
+
+void AdvanceFiber(LONG stage)
+{
+    ::InterlockedExchange(&s_fiberStage, stage);
+    ::SetEvent(s_fiberStageEvent);
+}
+
+/* A plain kernel wait, which dispatches nothing. */
+void PauseFiber(LONG stage)
+{
+    AdvanceFiber(stage);
+    if (::WaitForSingleObject(s_fiberResumeEvent, kFiberPauseCapMs) == WAIT_TIMEOUT) {
+        ::InterlockedIncrement(&s_fiberSelfReleases);
+    }
+}
+
+/* Never resumed after it switches back: the first fiber deletes it. */
+VOID CALLBACK SecondFiberProc(LPVOID first)
+{
+    SetFiberResult(FIBER_APP, (int64_t) (intptr_t) gwin_app_create());
+    ::SwitchToFiber(first);
+}
+
+DWORD WINAPI FiberThreadProc(LPVOID)
+{
+    LPVOID first = ::ConvertThreadToFiber(NULL);
+    SetFiberStep(FIBER_TO_FIBER, first != NULL);
+    if (first == NULL) {
+        AdvanceFiber(FIBER_RETURNING);
+        return 0;
+    }
+    LPVOID second = ::CreateFiber(kFiberStackBytes, SecondFiberProc, first);
+    SetFiberStep(FIBER_CREATE, second != NULL);
+    if (second == NULL) {
+        AdvanceFiber(FIBER_RETURNING);
+        return 0;
+    }
+    ::SwitchToFiber(second);
+    ::DeleteFiber(second);
+    PauseFiber(FIBER_DELETED);
+    SetFiberStep(FIBER_TO_THREAD, ::ConvertFiberToThread() != FALSE);
+    PauseFiber(FIBER_CONVERTED);
+    AdvanceFiber(FIBER_RETURNING);
+    return 0;
+}
+
+} // namespace
+
+/*
+ * The WM_CREATE gate, inside the exclusive side of the publication lock: it waits on a kernel event and calls
+ * nothing that could need the loader lock. The claim and the unconditional release work as GwinTestParkSlow's.
+ */
+void GwinTestCreateGateSlow()
+{
+    const LONG me = (LONG) ::GetCurrentThreadId();
+    if (::InterlockedCompareExchange(&g_gwinTestCreateGateThread, 0, me) != me) {
+        return;   // disarmed, or armed for another thread, since GwinTestCreateGatePoint read the gate
+    }
+    ::InterlockedExchange(&s_createState, CREATE_PARKED);
+    ::SetEvent(s_createParkedEvent);
+    if (::WaitForSingleObject(s_createReleaseEvent, kCreateGateCapMs) == WAIT_TIMEOUT) {
+        ::InterlockedIncrement(&s_createSelfReleases);
+    }
+    ::ResetEvent(s_createParkedEvent);
+    ::InterlockedExchange(&s_createState, CREATE_IDLE);
+}
+
 extern "C" {
 
 int32_t gwin_test_observe(int32_t on)
@@ -519,6 +740,7 @@ int32_t gwin_test_observe(int32_t on)
         }
         ResetLog(&s_eventLock, &s_eventCount);
         ResetLog(&s_delegateCallLock, &s_delegateCallCount);
+        ResetLog(&s_classNameLock, &s_classNameCount);
         ::InterlockedExchange(&g_gwinTestObserving, 1);
     }
     return GWIN_OK;
@@ -572,13 +794,11 @@ int32_t gwin_test_park_arm(int32_t on)
         }
         ::ResetEvent(s_parkedEvent);
         ::ResetEvent(s_releaseEvent);
+        ::InterlockedExchange(&s_parkSelfReleases, 0);
         ::InterlockedExchange(&s_parkState, PARK_ARMED);
         ::InterlockedExchange(&g_gwinTestParkThread, (LONG) ::GetCurrentThreadId());
     } else {
-        // Releases unconditionally: a thread that claimed the gate may not have stored PARK_PARKED yet.
-        ::InterlockedExchange(&g_gwinTestParkThread, 0);
-        ::InterlockedCompareExchange(&s_parkState, PARK_IDLE, PARK_ARMED);
-        ::SetEvent(s_releaseEvent);
+        DisarmPark();
     }
     return GWIN_OK;
 }
@@ -763,6 +983,220 @@ int32_t gwin_test_ime_composition(void* hwnd, int64_t view_id, int64_t lparam, i
     out4[2] = state.helperFailures;
     out4[3] = state.backstops;
     return escaped;
+}
+
+int32_t gwin_test_thread_capture(int64_t* out2)
+{
+    if (out2 == NULL) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    HANDLE self = NULL;
+    if (!::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &self, 0, FALSE,
+                           DUPLICATE_SAME_ACCESS)) {
+        return LastErrorStatus();
+    }
+    out2[0] = (int64_t) (intptr_t) self;
+    out2[1] = (int64_t) ::GetCurrentThreadId();
+    return GWIN_OK;
+}
+
+int32_t gwin_test_thread_wait(void* handle, int32_t timeout_ms)
+{
+    if (handle == NULL || !InRange(timeout_ms, kMaxThreadWaitMs)) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    const int64_t result = WaitResult((HANDLE) handle, (DWORD) timeout_ms);
+    return result < 0 ? GWIN_ERR_INVALID_ARG : (int32_t) result;
+}
+
+int32_t gwin_test_post_quit(void)
+{
+    const DWORD thread = PublishedThreadId();
+    if (thread == 0) {
+        return GWIN_ERR_NO_TOOLKIT;
+    }
+    if (!::PostThreadMessageW(thread, WM_QUIT, 0, 0)) {
+        return LastErrorStatus();
+    }
+    return GWIN_OK;
+}
+
+int32_t gwin_test_create_gate_arm(int32_t on)
+{
+    if (!EndEventsReady()) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    if (on == 0) {
+        const LONG selfReleases = ::InterlockedCompareExchange(&s_createSelfReleases, 0, 0);
+        DisarmCreateGate();
+        return (int32_t) selfReleases;
+    }
+    if (::InterlockedCompareExchange(&s_createState, 0, 0) == CREATE_PARKED) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    ::ResetEvent(s_createParkedEvent);
+    ::ResetEvent(s_createReleaseEvent);
+    ::InterlockedExchange(&s_createSelfReleases, 0);
+    ::InterlockedExchange(&s_createState, CREATE_ARMED);
+    ::InterlockedExchange(&g_gwinTestCreateGateThread, (LONG) ::GetCurrentThreadId());
+    return GWIN_OK;
+}
+
+int32_t gwin_test_create_gate_wait(int32_t timeout_ms)
+{
+    if (!EndEventsReady()) {
+        return 0;
+    }
+    const DWORD wait = timeout_ms < 0 ? 0 : (DWORD) timeout_ms;
+    return ::WaitForSingleObject(s_createParkedEvent, wait) == WAIT_OBJECT_0 ? 1 : 0;
+}
+
+int32_t gwin_test_create_gate_release(void)
+{
+    if (!EndEventsReady() || ::InterlockedCompareExchange(&s_createState, 0, 0) != CREATE_PARKED) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    ::SetEvent(s_createReleaseEvent);
+    return GWIN_OK;
+}
+
+int32_t gwin_test_go_wait(int32_t timeout_ms)
+{
+    if (!InRange(timeout_ms, kMaxGoWaitMs) || !EndEventsReady()) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    ::InterlockedIncrement(&s_goWaiters);
+    const int64_t result = WaitResult(s_goEvent, (DWORD) timeout_ms);
+    ::InterlockedDecrement(&s_goWaiters);
+    return result < 0 ? GWIN_ERR_INVALID_ARG : (int32_t) result;
+}
+
+int32_t gwin_test_go_and_release(void* handle, int32_t gate, int32_t enter_ms, int32_t hold_ms,
+                                 int32_t timeout_ms, int64_t* out10)
+{
+    if (handle == NULL || out10 == NULL || (gate != GWIN_TEST_GATE_PARK && gate != GWIN_TEST_GATE_CREATE)
+            || !InRange(enter_ms, kMaxEnterMs) || !InRange(hold_ms, kMaxHoldMs)
+            || !InRange(timeout_ms, kMaxReleaseWaitMs) || !EndEventsReady() || !ParkEventsReady()) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    HANDLE ending = (HANDLE) handle;
+
+    const int64_t before = ReadCounter(GWIN_TEST_COUNTER_DLLMAIN_RETIRE);
+    out10[0] = ::InterlockedCompareExchange(&s_goWaiters, 0, 0) > 0 ? 1 : 0;
+    out10[1] = before;
+    ::SetEvent(s_goEvent);
+
+    const ULONGLONG enterStart = ::GetTickCount64();
+    bool moved = ReadCounter(GWIN_TEST_COUNTER_DLLMAIN_RETIRE) != before;
+    while (!moved && ::GetTickCount64() - enterStart < (ULONGLONG) enter_ms) {
+        ::Sleep(1);
+        moved = ReadCounter(GWIN_TEST_COUNTER_DLLMAIN_RETIRE) != before;
+    }
+    out10[2] = moved ? 1 : 0;
+    out10[3] = (int64_t) (::GetTickCount64() - enterStart);
+
+    out10[4] = WaitResult(ending, (DWORD) hold_ms);
+
+    if (gate == GWIN_TEST_GATE_PARK) {
+        out10[5] = ::InterlockedCompareExchange(&s_parkState, 0, 0) == PARK_PARKED ? 1 : 0;
+        out10[6] = ::InterlockedCompareExchange(&s_parkSelfReleases, 0, 0);
+        DisarmPark();
+    } else {
+        out10[5] = ::InterlockedCompareExchange(&s_createState, 0, 0) == CREATE_PARKED ? 1 : 0;
+        out10[6] = ::InterlockedCompareExchange(&s_createSelfReleases, 0, 0);
+        DisarmCreateGate();
+    }
+
+    const ULONGLONG releaseStart = ::GetTickCount64();
+    out10[7] = WaitResult(ending, (DWORD) timeout_ms);
+    out10[8] = (int64_t) (::GetTickCount64() - releaseStart);
+    out10[9] = ReadCounter(GWIN_TEST_COUNTER_DLLMAIN_RETIRE);
+    return GWIN_OK;
+}
+
+int32_t gwin_test_fiber_start(int64_t* out2)
+{
+    if (out2 == NULL || !EndEventsReady()) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    if (s_fiberThread != NULL && ::WaitForSingleObject(s_fiberThread, 0) != WAIT_OBJECT_0) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    ::InterlockedExchange(&s_fiberStage, FIBER_STARTED);
+    ::InterlockedExchange(&s_fiberEndedPause, FIBER_STARTED);
+    ::InterlockedExchange(&s_fiberSelfReleases, 0);
+    for (int i = 0; i < FIBER_RESULT_COUNT; ++i) {
+        const bool step = i == FIBER_TO_FIBER || i == FIBER_CREATE || i == FIBER_TO_THREAD;
+        SetFiberResult(i, step ? -1 : 0);
+    }
+    ::ResetEvent(s_fiberStageEvent);
+    ::ResetEvent(s_fiberResumeEvent);
+
+    DWORD id = 0;
+    HANDLE thread = ::CreateThread(NULL, 0, FiberThreadProc, NULL, 0, &id);
+    if (thread == NULL) {
+        return LastErrorStatus();
+    }
+    s_fiberThread = thread;
+    out2[0] = (int64_t) (intptr_t) thread;
+    out2[1] = (int64_t) id;
+    return GWIN_OK;
+}
+
+int32_t gwin_test_fiber_step(int32_t stage, int32_t timeout_ms, int64_t* out9)
+{
+    if (out9 == NULL || stage < FIBER_DELETED || stage > FIBER_RETURNING || !InRange(timeout_ms, kMaxFiberStepMs)
+            || s_fiberThread == NULL || !EndEventsReady()) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    const ULONGLONG start = ::GetTickCount64();
+    LONG now = ::InterlockedCompareExchange(&s_fiberStage, 0, 0);
+    while (now < stage) {
+        const bool atPause = now == FIBER_DELETED || now == FIBER_CONVERTED;
+        if (atPause && ::InterlockedCompareExchange(&s_fiberEndedPause, 0, 0) < now) {
+            ::InterlockedExchange(&s_fiberEndedPause, now);
+            ::SetEvent(s_fiberResumeEvent);
+        }
+        const ULONGLONG waited = ::GetTickCount64() - start;
+        if (waited >= (ULONGLONG) timeout_ms) {
+            break;
+        }
+        ::WaitForSingleObject(s_fiberStageEvent, (DWORD) ((ULONGLONG) timeout_ms - waited));
+        now = ::InterlockedCompareExchange(&s_fiberStage, 0, 0);
+    }
+    out9[0] = now;
+    for (int i = 0; i < FIBER_RESULT_COUNT; ++i) {
+        out9[1 + i] = ::InterlockedCompareExchange64(&s_fiberResults[i], 0, 0);
+    }
+    out9[8] = ::InterlockedCompareExchange(&s_fiberSelfReleases, 0, 0);
+    return now >= stage ? 1 : 0;
+}
+
+int32_t gwin_test_class_log(uint16_t* names, int32_t* registered, int32_t capacity)
+{
+    if (BadBuffer(names, capacity) || BadBuffer(registered, capacity)) {
+        return GWIN_ERR_INVALID_ARG;
+    }
+    ::AcquireSRWLockShared(&s_classNameLock);
+    const LONG total = s_classNameCount;
+    const LONG kept = total < kClassNameCapacity ? total : kClassNameCapacity;
+    const LONG n = kept < capacity ? kept : capacity;
+    for (LONG i = 0; i < n; ++i) {
+        for (int32_t k = 0; k < GWIN_TEST_CLASS_NAME_CHARS; ++k) {
+            names[i * GWIN_TEST_CLASS_NAME_CHARS + k] = (uint16_t) s_classNames[i][k];
+        }
+    }
+    ::ReleaseSRWLockShared(&s_classNameLock);
+
+    HINSTANCE module = ::GetModuleHandleW(NULL);
+    for (LONG i = 0; i < n; ++i) {
+        WNDCLASSEXW info;
+        ::ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        const wchar_t* name = reinterpret_cast<const wchar_t*>(names + i * GWIN_TEST_CLASS_NAME_CHARS);
+        registered[i] = ::GetClassInfoExW(module, name, &info) ? 1 : 0;
+    }
+    return (int32_t) total;
 }
 
 } // extern "C"

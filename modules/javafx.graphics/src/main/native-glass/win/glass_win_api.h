@@ -175,15 +175,18 @@
  * thread, it DEFINES it - the thread that calls it is the toolkit thread for as long as it blocks;
  * and gwin_invoke_later is callable from ANY thread, its usual caller being Glass's
  * InvokeLaterDispatcher thread.
- * There is ONE lock that matters across threads, the publication lock of GlassApplication.h: the
- * toolkit HWND and thread id are published in the toolkit window's WM_CREATE arm and cleared under the
- * lock's exclusive side in its WM_NCDESTROY arm. A message for the toolkit window from another thread -
+ * There is ONE lock that matters across threads, the publication lock of GlassApplication.h, whose
+ * contract is stated at its declaration (sm_publicationLock): the toolkit HWND and thread id are published
+ * under its exclusive side in the toolkit window's WM_CREATE arm and retired under it by
+ * GlassApplication::RetirePublication - from the window's WM_NCDESTROY arm, or from DllMain when the toolkit
+ * thread ends with the window alive. A message for the toolkit window from another thread -
  * the post of gwin_invoke_later and of GlassApplication::ExecActionLater, and the SendNotifyMessage of a
  * synchronous call (gwin_invoke_and_wait, or any marshalled export) made off the toolkit thread - is sent
  * inside its shared side, which spans one load and that one call, so it reaches the toolkit window or is
- * refused, never a destroyed or recycled handle. The synchronous caller waits outside it, and the
- * WM_NCDESTROY arm releases the calls still queued. Nothing takes the lock on the toolkit thread's own
- * synchronous path.
+ * refused, never a destroyed or recycled handle. On the thread-end path this rests on the toolkit window
+ * outliving the DLL_THREAD_DETACH notification, which is measured, not documented. The synchronous caller
+ * waits outside the lock, and the retirement releases the calls still queued. Nothing takes the lock on the
+ * toolkit thread's own synchronous path.
  *
  * None of the WinRobot functions upcalls or blocks on Java, so Linker.Option.critical(true) is legal for
  * all of them - that statement is scoped to WinRobot and must not be read as a property of this header;
@@ -249,19 +252,21 @@ extern "C" {
  * gwin_test_fire_clipboard_callback and gwin_test_fire_dnd_callback left the facade and the release
  * library, and every gwin_test_* hook is now compiled only into the test build of glass.dll (US-068) - a
  * removal from what WinGlassNative bound, so the bump 6 -> 7 travelled with WinGlassNative.ABI_VERSION
- * 6 -> 7. The release glass.dll exports none of the twenty-six; both builds answer 7.
+ * 6 -> 7. The release glass.dll exports none of them; both builds answer 7.
  * TEST HOOKS - since ABI 7 compiled only into the test build of glass.dll and declared here only under
  * #ifdef GLASS_WIN_TEST_HOOKS; bound by WinGlassNativeShim and NOWHERE in WinGlassNative:
  * gwin_test_fire_callback, gwin_test_fire_window_callback, gwin_test_fire_clipboard_callback,
  * gwin_test_fire_dnd_callback, gwin_test_string_block, gwin_test_fire_screen_callback,
  * gwin_test_fire_accessible_callback, gwin_test_fire_text_range_callback,
- * gwin_test_variant_offsets, and the seventeen of the section at the end of this header:
+ * gwin_test_variant_offsets, and the twenty-eight of the section at the end of this header:
  * gwin_test_observe, gwin_test_counter, gwin_test_publication, gwin_test_event_log,
  * gwin_test_park_arm, gwin_test_park_wait, gwin_test_park_release, gwin_test_send_action_notify,
  * gwin_test_peek_private_messages, gwin_test_decoy_start, gwin_test_decoy_hunt,
  * gwin_test_decoy_messages, gwin_test_decoy_stop, gwin_test_prefs_capture, gwin_test_prefs_invoke,
- * gwin_test_prefs_delegate_calls and gwin_test_ime_composition. Adding, changing or removing those never
- * moves the version. */
+ * gwin_test_prefs_delegate_calls, gwin_test_ime_composition, gwin_test_thread_capture,
+ * gwin_test_thread_wait, gwin_test_post_quit, gwin_test_create_gate_arm, gwin_test_create_gate_wait,
+ * gwin_test_create_gate_release, gwin_test_go_wait, gwin_test_go_and_release, gwin_test_fiber_start,
+ * gwin_test_fiber_step and gwin_test_class_log. Adding, changing or removing those never moves the version. */
 
 GLASS_WIN_EXPORT int32_t gwin_abi_version(void);
 
@@ -269,7 +274,8 @@ GLASS_WIN_EXPORT int32_t gwin_abi_version(void);
 enum GwinStatus {
     GWIN_OK              = 0,
     GWIN_ERR_INVALID_ARG = -1,  /* NULL buffer, non-positive size, int overflow or a buffer that is too short */
-    GWIN_ERR_NO_TOOLKIT  = -2,  /* No toolkit window - never created, or already destroyed. NOTHING was
+    GWIN_ERR_NO_TOOLKIT  = -2,  /* No toolkit window - never created, already destroyed, or its thread ended
+                                 * (the publication is retired then, see gwin_app_create). NOTHING was
                                  * scheduled and NO callback will arrive for the id that was passed, so
                                  * Java may drop its registry entry. The JNI entry points this replaces
                                  * failed exactly this silently and were declared void: ExecAction returned
@@ -718,10 +724,25 @@ GLASS_WIN_EXPORT int32_t gwin_app_set_callbacks(const GwinAppCallbacks* cb, void
  * discarded _init's jlong, and must never cache it for DestroyWindow (gwin_terminate_loop reads the published
  * HWND - HWND values are recycled).
  * THREAD: the thread that will call gwin_run_loop (SWT-embedded: the embedder's UI thread), before it -
- * RoInitialize's apartment is the one gwin_run_loop's OleInitialize then joins. A second call leaks the
- * first instance, as the JNI did. No upcall on the calling thread; the two WinRT sinks may be invoked
- * as soon as they are registered, on any thread, and post to the toolkit window (see GwinPrefsCallbacks
- * THREAD). NULL when a C++ exception was caught. critical(true) FORBIDDEN.
+ * RoInitialize's apartment is the one gwin_run_loop's OleInitialize then joins. A second call publishes its
+ * window in place of the first one's, which it does not destroy, as the JNI did: that window and its object
+ * stay until the window is destroyed on its own thread (gwin_terminate_loop destroys only the published
+ * window). That destruction leaves the newer publication alone, releases the gwin_invoke_and_wait calls still
+ * queued for that window and, when the second call ran on another thread, ends its thread's gwin_run_loop and
+ * nested loops; after a second call on the same thread those loops follow the later window. What the displaced
+ * toolkit still shares with the newer one is listed under GlassApplication::RetirePublication. No upcall on the
+ * calling thread; the two WinRT sinks may be invoked as soon as they are registered, on any thread, and
+ * post to the toolkit window (see GwinPrefsCallbacks THREAD). NULL when a C++ exception was caught.
+ * critical(true) FORBIDDEN.
+ * Before anything else it resolves every user32 delay-load import of this library (__HrLoadAllImportsForDll),
+ * so that no holder of the publication lock makes the first call through a thunk. That requires every user32
+ * function glass.dll imports to exist on the running Windows: a missing one raises a structured exception here
+ * instead of at its first call. An answer other than S_OK does not refuse the creation. The publication made
+ * here is retired when the toolkit window is destroyed (gwin_terminate_loop) or, when the calling thread ends
+ * first - the SWT-embedded thread, or one whose gwin_run_loop a WM_QUIT ended - by DllMain on that thread
+ * (GlassApplication::RetirePublication, which lists what it does not cover): from then on gwin_invoke_later and
+ * gwin_invoke_and_wait answer GWIN_ERR_NO_TOOLKIT, and a gwin_invoke_and_wait queued from another thread
+ * returns it, its runnable not run.
  */
 GLASS_WIN_EXPORT void* gwin_app_create(void);
 
@@ -732,12 +753,29 @@ GLASS_WIN_EXPORT void* gwin_app_create(void);
  *   2. launchable_id != 0 -> run_runnable(user, launchable_id) INSIDE that apartment. Java must NOT
  *      run the launchable itself before the downcall: the JNI ran it after OleInitialize and before
  *      the pump, and Application.run passes Screen.initScreens() + FX startup as it.
- *   3. while (GlassApplication::GetInstance() && GetMessage(&msg, NULL, 0, 0) > 0)
+ *   3. while (GlassApplication::ThreadHasToolkitWindow() && GetMessage(&msg, NULL, 0, 0) > 0)
  *          { TranslateMessage; DispatchMessage; glass_prefs_run_deferred(); }
- *      - the instance may be destroyed by a nested loop, and WM_QUIT is deliberately LEFT on the
- *      queue. The GetInstance() term is load-bearing; the queue is not drained. The JNI body had no
- *      glass_prefs_run_deferred step: it delivers the preference types a WinRT sink kept because its
- *      post failed (see GwinPrefsCallbacks THREAD), and does nothing else.
+ *      - this thread's toolkit window may be destroyed by a nested loop, and WM_QUIT is deliberately
+ *      LEFT on the queue. The ThreadHasToolkitWindow() term is load-bearing; the queue is not drained.
+ *      Where the JNI read GetInstance(), the published toolkit, it asks whether the toolkit window THIS
+ *      thread created last still exists, so the loop of a toolkit that a second gwin_app_create on another
+ *      thread displaced ends with its own window, while after a second call on the same thread it follows
+ *      the later window, and a call on a thread with no toolkit window returns at once, also while
+ *      another thread's toolkit is published. The window the loop follows, destroyed inside a message sent to
+ *      this thread (a cross-thread gwin_invoke_and_wait whose runnable terminates, a sent WM_CLOSE), sets the loop wake
+ *      timer, a thread timer, from its WM_NCDESTROY arm unless it is running, so a GetMessage waiting here returns - a
+ *      message still queued, else the timer's WM_TIMER - and the pump ends. A timer and not a posted message: a post is
+ *      refused while the queue is at its quota, and the destroy discards the messages posted to the window that filled
+ *      it, which would leave GetMessage waiting on an empty queue. This pump and gwin_enter_nested_event_loop's are the
+ *      Glass pumps of the thread, each counted while it is on the stack (GlassApplication::PumpScope); one WM_TIMER
+ *      wakes one retrieval, so while the thread has no toolkit window and a Glass pump is on the stack the timer keeps
+ *      coming every period, whichever pump dispatches it - a nested loop, a modal loop of the system or an embedder's
+ *      pump run inside a message handled here - and the outermost Glass pump, normally this one, cancels it when it
+ *      ends, so step 4's GetMessage is not answered by it. With no Glass pump on the stack (an embedder's pump after
+ *      the toolkit window is gone) the timer's procedure cancels it at the first WM_TIMER, which that pump retrieves
+ *      once. The JNI body had no glass_prefs_run_deferred step: it delivers the preference types a WinRT sink kept
+ *      because its post failed (see GwinPrefsCallbacks THREAD), and does nothing else. A WM_QUIT ends the pump with the
+ *      toolkit still published; it stays published until the window is destroyed or this thread ends (gwin_app_create).
  *   4. the Windows 7 + Narrator workaround: if GetAccessibilityCount() > 0 && !IS_WIN8, one more
  *      SetTimer(NULL, NULL, 1000, NULL) / GetMessage / KillTimer round. Unreachable on Windows 10+;
  *      carried over anyway.
@@ -756,22 +794,41 @@ GLASS_WIN_EXPORT void gwin_run_loop(int64_t launchable_id);
  * window - the toolkit thread - which is where Application.terminate -> finishTerminating runs.
  * Note what happens INSIDE it: WM_DESTROY -> RegisterClipboardViewerId(0) ->
  * GwinClipboardCallbacks.dispose_peer for the registered clipboard peer (an upcall from inside the
- * FFM downcall, on an attached thread); then the WM_NCDESTROY arm takes the publication lock
- * exclusively - so it waits for a gwin_invoke_later or a cross-thread synchronous call that is inside
- * its shared side, one PostMessage or SendNotifyMessage - clears the published HWND and thread id,
- * releases every gwin_invoke_and_wait still queued from another thread (they answer
- * GWIN_ERR_NO_TOOLKIT, their runnables not run), clears pInstance, and the pump in gwin_run_loop
- * returns. From then on every gwin_invoke_later and gwin_invoke_and_wait is refused, also one made by
- * the runnable that called this after it returns. NEVER critical.
+ * FFM downcall, on an attached thread); then the WM_NCDESTROY arm retires the publication
+ * (GlassApplication::RetirePublication) under the publication lock's exclusive side - so it waits for a
+ * gwin_invoke_later or a cross-thread synchronous call that is inside its shared side, one PostMessage or
+ * SendNotifyMessage - clears the published HWND and thread id and pInstance, releases every
+ * gwin_invoke_and_wait still queued from another thread (they answer GWIN_ERR_NO_TOOLKIT, their runnables
+ * not run), and the pump in gwin_run_loop returns. From then on every gwin_invoke_later and
+ * gwin_invoke_and_wait is refused, also one made by the runnable that called this after it returns.
+ * Then, when DestroyWindow answers nonzero - this call destroyed the window read - it unregisters the window
+ * class of every Glass window destroyed so far, the toolkit window's included: BaseWnd records a window's
+ * class atom at its WM_NCDESTROY, and an atom whose UnregisterClass fails stays recorded. That step waits while
+ * another thread unregisters recorded atoms (the drain lock of BaseWnd.cpp), so it also retries an atom that
+ * thread failed to unregister. After DestroyWindow
+ * it reads neither a toolkit object, which may be deleted, nor the publication, under which a toolkit created
+ * since on another thread may stand with the same HWND value. A call that destroyed nothing (another thread, a
+ * second call) unregisters nothing. Not covered, their classes stay registered: a Glass window
+ * destroyed after this has returned, unless gwin_window_close destroyed it (this ran inside that destroy,
+ * and gwin_window_close then unregisters them itself); windows never destroyed, alive at terminate or freed
+ * by a thread end; the retirement by DllMain; a toolkit window destroyed by a foreign DestroyWindow; a window
+ * whose RegisterClassEx succeeded and whose CreateWindowEx failed, when this runs before the loop dispatched its
+ * unregister action. NEVER critical.
  */
 GLASS_WIN_EXPORT void gwin_terminate_loop(void);
 
 /*
  * GlassApplication::EnterNestedEventLoop, now JVM-free: sm_shouldLeaveNestedLoop = false;
- * pump while (GetInstance() && !sm_shouldLeaveNestedLoop && GetMessage(...) > 0), delivering after each
- * DispatchMessage the preference types a WinRT sink kept, as gwin_run_loop's pump does;
- * sm_shouldLeaveNestedLoop = false again on the way out. The RETURN VALUE is not part of this ABI:
- * it never left Java in the first place and WinApplication holds it now. Toolkit thread only.
+ * pump while (ThreadHasToolkitWindow() && !sm_shouldLeaveNestedLoop && GetMessage(...) > 0), delivering
+ * after each DispatchMessage the preference types a WinRT sink kept, as gwin_run_loop's pump does;
+ * sm_shouldLeaveNestedLoop = false again on the way out. Like that pump (step 3 there) it ends with this
+ * thread's toolkit window, also one destroyed inside a sent message (step 3's loop wake timer), where the JNI
+ * read GetInstance(). It is a counted Glass pump too (GlassApplication::PumpScope): while the thread has no toolkit
+ * window and it or a Glass pump below it is on the stack the wake timer keeps running, also after a pump inside it that
+ * is not Glass's has dispatched a WM_TIMER of it, and when it is the outermost Glass pump it cancels the timer as it
+ * ends.
+ * The RETURN VALUE is not part of this ABI: it never left Java in the first place and WinApplication
+ * holds it now. Toolkit thread only.
  * BLOCKS and dispatches, so it upcalls re-entrantly. NEVER critical.
  */
 GLASS_WIN_EXPORT void gwin_enter_nested_event_loop(void);
@@ -793,11 +850,13 @@ GLASS_WIN_EXPORT void gwin_leave_nested_event_loop(void);
  *     pending list and SendNotifyMessage(toolkit HWND, WM_DO_ACTION_NOTIFY) queues it; the toolkit
  *     thread handles it where it handled the SendMessage of the JNI, ahead of posted messages. The
  *     caller then waits outside the lock, handling the messages other threads send to it meanwhile,
- *     as SendMessage does. The WM_NCDESTROY arm releases a call that is still queued. While the
+ *     as SendMessage does. The retirement of the publication - the WM_NCDESTROY arm, or DllMain when the
+ *     toolkit thread ends - releases a call that is still queued. While the
  *     toolkit thread runs such a call, InSendMessageEx there answers ISMEX_NOTIFY, not the ISMEX_SEND
  *     of the JNI's SendMessage; nothing in this library asks.
  * GWIN_OK when the runnable ran. GWIN_ERR_NO_TOOLKIT when it did not: no toolkit window was published,
- * the window was destroyed before the runnable started, or, from another thread, CreateEventW failed
+ * the window was destroyed before the runnable started, the toolkit thread ended before the runnable
+ * started, or, from another thread, CreateEventW failed
  * for the event the caller waits on, so nothing was queued; no callback arrives then, as with
  * ExecAction's silent early return of the JNI. Java must IGNORE GWIN_ERR_NO_TOOLKIT: the JNI threw
  * nothing and blocked nobody. NEVER critical.
@@ -813,16 +872,17 @@ GLASS_WIN_EXPORT int32_t gwin_invoke_and_wait(int64_t runnable_id);
  * through GlassApplication::PostToToolkit: the published HWND is loaded and posted to inside the
  * shared side of the publication lock, so a teardown on the toolkit thread waits for that one
  * PostMessage, and a post that loses the race with it is refused, not attempted - it never reaches a
- * destroyed or recycled handle, and never becomes PostMessage(NULL, ...), which posts a thread message
- * to the CALLER.
+ * destroyed or recycled handle (on the thread-end path see the threading paragraph at the head of this
+ * header), and never becomes PostMessage(NULL, ...), which posts a thread message to the CALLER.
  *
  * GWIN_OK: posted. GWIN_ERR_NO_TOOLKIT: no toolkit window is published, or PostMessage failed, or the
  * action could not be allocated; in every case nothing is posted, an allocated action is destroyed and
  * no callback will arrive, so Java may drop the id - ExecActionLater of the JNI ignored PostMessage's
  * result and leaked the action, and the runnable did not run either way. The action is allocated with
  * new (std::nothrow), so no std::bad_alloc leaves this export, where the JNI's new threw it through the
- * JNI call. An action posted but not dispatched before the toolkit window is destroyed is never
- * dispatched, and leaks its id exactly as the JNI leaked its JGlobalRef. NEVER critical.
+ * JNI call. An action posted but not dispatched before the toolkit window is destroyed or, after a WM_QUIT
+ * ended gwin_run_loop, before the toolkit thread ends is never dispatched, and leaks its id exactly as the
+ * JNI leaked its JGlobalRef. NEVER critical.
  */
 GLASS_WIN_EXPORT int32_t gwin_invoke_later(int64_t runnable_id);
 
@@ -1554,7 +1614,11 @@ GLASS_WIN_EXPORT gwin_window_t gwin_window_create(void* owner_hwnd, void* monito
  * Returns DestroyWindow's BOOL as 1 / 0 (0 also when a C++ exception was caught). DestroyWindow
  * sends WM_DESTROY and WM_NCDESTROY synchronously, so notify_close is possible, notify_destroy is
  * certain and notify_dispose is likely (DESTRUCTION ORDER) before this returns. Does not null-check
- * the GlassWindow. BLOCKS and UPCALLS.
+ * the GlassWindow. When DestroyWindow answered nonzero and no toolkit window is published afterwards - a
+ * gwin_terminate_loop ran inside the destroy, from notify_destroy say, before this window recorded its
+ * class atom, and the unregister its destruction posts is refused - it unregisters the recorded window
+ * classes itself, this window's included (BaseWnd::UnregisterRetiredClasses, as gwin_terminate_loop
+ * does); with a toolkit published the posted unregister does that. BLOCKS and UPCALLS.
  */
 GLASS_WIN_EXPORT int32_t gwin_window_close(gwin_window_t win);
 
@@ -3076,14 +3140,15 @@ GLASS_WIN_EXPORT int32_t gwin_test_variant_offsets(int32_t* out11);
 #endif /* GLASS_WIN_TEST_HOOKS */
 
 /*
- * ---- Shim-only test hooks: counters, the toolkit window, the preference sinks and the IME path ----
+ * ---- Shim-only test hooks: counters, the toolkit window, the preference sinks, the IME path, the toolkit
+ * thread's end and the window classes ----
  *
  * Only in the test build of glass.dll (GLASS_WIN_TEST_HOOKS), never called by production code, bound by
  * WinGlassNativeShim only. Each does nothing until a test calls or arms it: the probes they place in
  * production code (glass_win_test.h) test one flag and fall through while it is clear, and are empty
- * inlines in the release build. The three enums of this section stay visible in both builds, because
- * production code passes their constants to those probes. They change no prototype, layout or value
- * WinGlassNative binds, so GLASS_WIN_ABI_VERSION does not move for them.
+ * inlines in the release build. The three enums whose constants production code passes to those probes
+ * (GwinTestCounter, GwinTestEvent, GwinTestDelegate) stay visible in both builds. They change no prototype,
+ * layout or value WinGlassNative binds, so GLASS_WIN_ABI_VERSION does not move for them.
  */
 
 /* gwin_test_counter indices. Each counts only while gwin_test_observe is on. */
@@ -3107,11 +3172,25 @@ enum GwinTestCounter {
                                             * window published; their types were kept for a later delivery */
     GWIN_TEST_COUNTER_PREFS_DEFERRED_RUN = 11, /* deliveries of kept types: the updates of the glass-win
                                                 * crate's run_deferred (glass_prefs_run_deferred) */
-    GWIN_TEST_COUNTER_PREFS_WAKE_TIMER = 12    /* wake timers armed on the toolkit window because a sink's wake
+    GWIN_TEST_COUNTER_PREFS_WAKE_TIMER = 12,   /* wake timers armed on the toolkit window because a sink's wake
                                                 * post was refused with the window published: SetTimer
                                                 * succeeded, on the toolkit thread, from either path */
+    GWIN_TEST_COUNTER_DLLMAIN_RETIRE = 13,     /* DLL_THREAD_DETACH notifications whose thread DllMain's lock-free
+                                                * compare found to be the published toolkit thread: counted on
+                                                * the ending thread, before GlassApplication::RetirePublication
+                                                * takes the publication lock and compares again */
+    GWIN_TEST_COUNTER_USER32_RESOLVED = 14,    /* gwin_app_create calls whose __HrLoadAllImportsForDll of the
+                                                * "USER32.dll" delay-load descriptor answered S_OK */
+    GWIN_TEST_COUNTER_NON_PREFS_POST = 15,     /* PostMessage calls aimed at the toolkit window whose message is not
+                                                * WM_PREFERENCES_CHANGED, counted just before the call: what
+                                                * counter 0 counts minus what counter 6 counts, as one value that
+                                                * one read gives */
+    GWIN_TEST_COUNTER_ACTION_QUEUED = 16       /* synchronous calls from another thread queued for the toolkit
+                                                * window: linked in the pending list, their SendNotifyMessage
+                                                * answered nonzero; counted inside the shared side of the
+                                                * publication lock. Preference activity never counts here */
 };
-#define GWIN_TEST_COUNTER_COUNT 13
+#define GWIN_TEST_COUNTER_COUNT 17
 
 #ifdef GLASS_WIN_TEST_HOOKS
 /*
@@ -3126,9 +3205,10 @@ GLASS_WIN_EXPORT int64_t gwin_test_counter(int32_t which);
 
 /*
  * TEST HOOK. out2[0] = the published toolkit HWND, out2[1] = the published toolkit thread id, 0 for none:
- * GlassApplication::GetToolkitHWND / GetMainThreadId, stored in the toolkit window's WM_CREATE arm and
- * cleared in its WM_NCDESTROY arm. Two atomic reads, not one snapshot. Any thread. GWIN_ERR_INVALID_ARG
- * when out2 is NULL.
+ * GlassApplication::GetToolkitHWND / GetMainThreadId, published in the toolkit window's WM_CREATE arm and
+ * retired by GlassApplication::RetirePublication, from its WM_NCDESTROY arm or from DllMain at the toolkit
+ * thread's end. Two atomic reads with no lock, not one snapshot. Any thread. GWIN_ERR_INVALID_ARG when out2 is
+ * NULL.
  */
 GLASS_WIN_EXPORT int32_t gwin_test_publication(int64_t* out2);
 #endif /* GLASS_WIN_TEST_HOOKS */
@@ -3266,6 +3346,123 @@ GLASS_WIN_EXPORT int32_t gwin_test_prefs_delegate_calls(int32_t* out5, int32_t c
  */
 GLASS_WIN_EXPORT int32_t gwin_test_ime_composition(void* hwnd, int64_t view_id, int64_t lparam,
                                                    int32_t fault_at, int32_t* out4);
+
+/*
+ * TEST HOOKS. Thread handles. gwin_test_thread_capture duplicates the CALLING thread's pseudo handle into a real
+ * one (DuplicateHandle, same access), which stays valid after the thread has ended and is signaled then:
+ * out2[0] = the handle, out2[1] = the calling thread's id. These hooks never close it; a test may close it with
+ * kernel32!CloseHandle or leave it to the process exit. Returns GWIN_OK, GWIN_ERR_INVALID_ARG when out2 is NULL,
+ * or DuplicateHandle's Win32 error, with nothing written. Any thread.
+ * gwin_test_thread_wait waits up to timeout_ms (0..30000; 0 only polls) on such a handle: 1 when the thread has
+ * ended, 0 when it had not at the timeout, GWIN_ERR_INVALID_ARG for a NULL handle, a timeout out of range or a
+ * failed wait. Any thread. It takes no lock, allocates nothing and loads nothing, so it may be called while a
+ * thread holds the loader lock in DllMain.
+ */
+GLASS_WIN_EXPORT int32_t gwin_test_thread_capture(int64_t* out2);
+GLASS_WIN_EXPORT int32_t gwin_test_thread_wait(void* handle, int32_t timeout_ms);
+
+/*
+ * TEST HOOK. PostThreadMessageW(the published toolkit thread id, WM_QUIT, 0, 0), the id read with no lock:
+ * gwin_run_loop's GetMessage then answers 0 and the pump returns with the toolkit still published. GWIN_OK,
+ * GWIN_ERR_NO_TOOLKIT when no thread id is published, or PostThreadMessageW's Win32 error. Any thread.
+ */
+GLASS_WIN_EXPORT int32_t gwin_test_post_quit(void);
+
+/*
+ * TEST HOOKS. The WM_CREATE gate, in the shape of the park gate. gwin_test_create_gate_arm(1) arms a one-shot gate
+ * for the CALLING thread: the next toolkit WM_CREATE it handles (gwin_app_create) stops inside the exclusive side
+ * of the publication lock, after the HWND store and before the thread-id store, so every guarded post, send and
+ * teardown waits for it; it signals "parked" and waits on a kernel event until released - or by itself after
+ * 20 s, which it counts. The events are created by the first arm, never at the gate, and the gate allocates,
+ * prints and loads nothing. Arm(1) answers GWIN_ERR_INVALID_ARG while a thread is parked or when the events
+ * cannot be created, otherwise GWIN_OK; re-arm only after the previous armed gwin_app_create has returned.
+ * gwin_test_create_gate_arm(0) disarms and releases a parked thread, or one that has claimed the gate and not
+ * yet parked (the release event stays set until the next arm(1)), and returns how often the gate released itself
+ * since the last arm(1). While a thread is parked here the publication lock is held exclusively: call only hooks
+ * that take no publication lock and send nothing to the toolkit window - not gwin_invoke_later,
+ * gwin_invoke_and_wait or gwin_test_send_action_notify.
+ * gwin_test_create_gate_wait: 1 when a thread is parked now or parks within timeout_ms, else 0. Any thread.
+ * gwin_test_create_gate_release: GWIN_OK, or GWIN_ERR_INVALID_ARG when no thread is parked. Any thread.
+ */
+GLASS_WIN_EXPORT int32_t gwin_test_create_gate_arm(int32_t on);
+GLASS_WIN_EXPORT int32_t gwin_test_create_gate_wait(int32_t timeout_ms);
+GLASS_WIN_EXPORT int32_t gwin_test_create_gate_release(void);
+
+/* gwin_test_go_and_release: the gate whose holder it releases. */
+enum GwinTestGate {
+    GWIN_TEST_GATE_PARK   = 0,  /* gwin_test_park_arm's: a guarded post parked in the shared side        */
+    GWIN_TEST_GATE_CREATE = 1   /* gwin_test_create_gate_arm's: a WM_CREATE parked in the exclusive side */
+};
+
+/*
+ * TEST HOOKS. A thread end under a gate, driven by ONE downcall, so that the thread that drives it needs no
+ * safepoint while the ending thread holds the loader lock in DllMain.
+ * gwin_test_go_wait blocks the CALLING thread - the one that is to end - on a kernel event until
+ * gwin_test_go_and_release sets it, or for timeout_ms (0..30000): 1 when go came, 0 at the timeout,
+ * GWIN_ERR_INVALID_ARG for a timeout out of range, a failed wait, or when the event cannot be created. One go
+ * releases one wait; a go that finds no thread waiting releases the next one.
+ * gwin_test_go_and_release, on the releasing thread, with `handle` a gwin_test_thread_capture handle of the
+ * ending thread:
+ *   1. reads counter GWIN_TEST_COUNTER_DLLMAIN_RETIRE and sets go;
+ *   2. reads that counter again, with Sleep(1) between reads, for up to enter_ms, until it has moved: the ending
+ *      thread is then in DllMain, past its lock-free match, before the publication lock (it counts only while
+ *      gwin_test_observe is on);
+ *   3. waits hold_ms on `handle`;
+ *   4. records whether `gate` (enum GwinTestGate) still holds a thread, then disarms and releases it as its
+ *      arm(0) does;
+ *   5. waits up to timeout_ms on `handle` again.
+ * Each step runs whatever the earlier ones found. out10: [0] 1 if a thread was in gwin_test_go_wait when go was
+ * set, else 0; [1] the counter before go; [2] 1 if it moved within enter_ms, else 0; [3] the milliseconds step 2
+ * took; [4] 1 if `handle` was signaled during the hold, 0 if not, -1 if the wait failed; [5] 1 if the gate still
+ * held a thread at step 4, else 0; [6] how often that gate released itself at its cap since its last arm(1);
+ * [7] as [4], for the wait of step 5; [8] the milliseconds step 5 took; [9] the counter at the end.
+ * Returns GWIN_OK, or GWIN_ERR_INVALID_ARG - with nothing done and go not set - for a NULL handle or out10, an
+ * unknown gate, enter_ms outside 0..10000, hold_ms outside 0..5000, timeout_ms outside 0..15000, or events that
+ * cannot be created: its waits add up to 30 s at most, and the WM_CREATE gate's 20 s cap outlasts steps 2 and 3.
+ * It takes no lock of this library and prints, loads and starts nothing. On its first call with valid arguments
+ * it creates the hooks' events (both gates', go's and the fiber sequence's), before go is set, unless an earlier
+ * hook created them; otherwise it allocates nothing. So it may run while a thread holds the loader lock and
+ * another is parked at either gate. Any thread but the ending one.
+ */
+GLASS_WIN_EXPORT int32_t gwin_test_go_wait(int32_t timeout_ms);
+GLASS_WIN_EXPORT int32_t gwin_test_go_and_release(void* handle, int32_t gate, int32_t enter_ms, int32_t hold_ms,
+                                                  int32_t timeout_ms, int64_t* out10);
+
+/*
+ * TEST HOOKS. The fiber sequence, on a native thread these hooks create, which never calls into Java and
+ * retrieves no message: it converts itself to a fiber (ConvertThreadToFiber), creates a second fiber with a 1 MiB
+ * stack (CreateFiber) and switches to it; that fiber calls gwin_app_create and switches back; the first fiber
+ * deletes it (DeleteFiber) - pause 1 - calls ConvertFiberToThread - pause 2 - and the thread returns. A pause is
+ * a plain WaitForSingleObject, which dispatches nothing, and ends by itself after 20 s, which is counted. When
+ * ConvertThreadToFiber or CreateFiber fails, the thread records the failure and returns at once.
+ * gwin_test_fiber_start starts it: out2[0] = the thread's handle, signaled once the thread has ended and never
+ * closed by these hooks, out2[1] = its id. The caller must not close that handle either: the hook keeps it to
+ * answer the next start. GWIN_OK; GWIN_ERR_INVALID_ARG when out2 is NULL, a thread started earlier has not
+ * ended, or the events cannot be created; CreateThread's Win32 error otherwise.
+ * gwin_test_fiber_step(stage, timeout_ms, out9) waits up to timeout_ms (0..15000) until the thread has reached
+ * `stage` - 1 paused after DeleteFiber, 2 paused after ConvertFiberToThread, 3 returning - and ends, once, each
+ * pause before `stage` that the thread reaches meanwhile. Returns 1 when the stage was reached, 0 when not, and
+ * GWIN_ERR_INVALID_ARG for a stage out of 1..3, a timeout out of range, out9 NULL or no thread started.
+ * out9: [0] the stage now (0 before pause 1); [1] ConvertThreadToFiber: 1 succeeded, 0 failed, -1 not reached;
+ * [2] its Win32 error, 0 unless it failed; [3], [4] the same for CreateFiber; [5] what gwin_app_create returned, the
+ * HWND, 0 for NULL or not reached; [6], [7] as [1], [2] for ConvertFiberToThread; [8] the pauses that ended by
+ * themselves. Start and step are never called concurrently with each other.
+ */
+GLASS_WIN_EXPORT int32_t gwin_test_fiber_start(int64_t* out2);
+GLASS_WIN_EXPORT int32_t gwin_test_fiber_step(int32_t stage, int32_t timeout_ms, int64_t* out9);
+
+/* gwin_test_class_log: the UTF-16 code units of one name slot, its terminating NUL included. */
+#define GWIN_TEST_CLASS_NAME_CHARS 256
+
+/*
+ * TEST HOOK. The window classes BaseWnd::Create registered while observing, in registration order
+ * (gwin_test_observe(1) empties the log; 32 are kept). Returns how many were recorded and writes the first
+ * min(total, capacity): slot i of `names`, the GWIN_TEST_CLASS_NAME_CHARS code units from
+ * names[i * GWIN_TEST_CLASS_NAME_CHARS], holds the i-th class name, NUL-terminated, and registered[i] is 1 when
+ * GetClassInfoExW(GetModuleHandle(NULL), name) still finds the class, else 0, asked after the log's lock is
+ * released. GWIN_ERR_INVALID_ARG for capacity < 0, or names or registered NULL with capacity > 0. Any thread.
+ */
+GLASS_WIN_EXPORT int32_t gwin_test_class_log(uint16_t* names, int32_t* registered, int32_t capacity);
 #endif /* GLASS_WIN_TEST_HOOKS */
 
 #ifdef __cplusplus

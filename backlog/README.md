@@ -67,6 +67,7 @@ The code of these is on `master`. What is left is for the owner. Each story's "I
 | [US-027](US-027-add-a-rust-toolchain-to-the-native-build-and-ci.md) | Add Rust to the native build and CI | PR #66 | Confirm two side effects; record a green CI run |
 | [US-028](US-028-build-and-link-the-rust-slices-on-macos.md) | Build and link the Rust code on macOS | PR #70 | Confirm the side effects |
 | [US-029](US-029-port-the-glass-windows-winrt-preferences-to-rust.md) | Move the Windows system-settings code of Glass to Rust | PR #76 | `tests/system` preference tests; manual check; accept the side effects |
+| [US-052](US-052-fix-two-glass-windows-toolkit-teardown-gaps.md) | Windows: refuse calls once the toolkit thread has ended without a shutdown, and unregister the window classes | PR #78, open | Commit the review fix and get CI green; robot and `tests/system` runs on Windows; two upstream issues; rulings |
 | [US-062](US-062-fix-two-prism-sw-fixed-point-edge-cases.md) | Fix two rounding slips in the software renderer | not merged | Bring the branch up to date and open its PR |
 
 US-063 (*blend a partly covered box edge under `SRC` by its coverage in the software compositor*) was filed on the
@@ -96,7 +97,6 @@ US-062 branch and reaches `master` with it.
 | [US-043](US-043-fix-seven-latent-defects-in-the-d3d-pipeline-cpp.md) | Seven defects in the Direct3D C++; one can crash the JVM after a failed shader creation | Now. US-047 waits for it |
 | [US-041](US-041-fix-gstbuffer-map-misuse-a-leaked-buffer-and-a-float-to-int-ub-in-fxplugins.md) | Four defects in the media plugins (a write through a read-only buffer, a leak, an unchecked conversion) | Now. US-032 and US-033 wait for it |
 | [US-051](US-051-keep-the-mta-alive-for-mfwrapper-com-calls.md) | The Windows H.265 decoder relies on another component to keep COM alive | Now. US-034 waits for it |
-| [US-052](US-052-fix-two-glass-windows-toolkit-teardown-gaps.md) | Windows: if the toolkit thread ends without a shutdown, a later `invokeAndWait` waits for ever | Now. Before slice 3 of US-031 |
 | [US-053](US-053-fix-two-glass-windows-window-procedure-hazards.md) | Windows: a late clean-up can hit another window; a private message is trusted as a pointer | Now. Before slice 3 of US-031 |
 | [US-042](US-042-fix-the-lost-wake-up-and-unchecked-frame-geometry-in-the-gtk-screencast.md) | Wayland screen capture can hang or read past a frame buffer | After US-038 |
 
