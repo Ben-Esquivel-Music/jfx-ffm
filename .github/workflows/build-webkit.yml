@@ -127,10 +127,10 @@ jobs:
           test -n "$jfx_version"
           test -n "$icu_version"
 
-          # ICU release assets are named icu4c-77_1-data-bin-l.zip inside the
-          # release-77-1 tag.
-          icu_file_version="$(printf '%s' "$icu_version" | tr '.' '_')"
-          icu_release_version="$(printf '%s' "$icu_version" | tr '.' '-')"
+          # Since ICU 78 neither name converts the dots: the asset
+          # icu4c-79.1-data-bin-l.zip is inside the release-79.1 tag.
+          icu_file_version="$icu_version"
+          icu_release_version="$icu_version"
 
           release_tag='${{ inputs.release_tag }}'
           if [ -z "$release_tag" ]; then

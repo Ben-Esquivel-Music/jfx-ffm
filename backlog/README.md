@@ -68,7 +68,7 @@ The code of these is on `master`. What is left is for the owner. Each story's "I
 | [US-028](US-028-build-and-link-the-rust-slices-on-macos.md) | Build and link the Rust code on macOS | PR #70 | Confirm the side effects |
 | [US-029](US-029-port-the-glass-windows-winrt-preferences-to-rust.md) | Move the Windows system-settings code of Glass to Rust | PR #76 | `tests/system` preference tests; manual check; accept the side effects |
 | [US-052](US-052-fix-two-glass-windows-toolkit-teardown-gaps.md) | Windows: refuse calls once the toolkit thread has ended without a shutdown, and unregister the window classes | PR #78, open | Commit the review fix and get CI green; robot and `tests/system` runs on Windows; two upstream issues; rulings |
-| [US-062](US-062-fix-two-prism-sw-fixed-point-edge-cases.md) | Fix two rounding slips in the software renderer | not merged | Bring the branch up to date and open its PR |
+| [US-062](US-062-fix-two-prism-sw-fixed-point-edge-cases.md) | Fix two rounding slips in the software renderer | not merged | Bring the branch up to date and open its PR. Its part 2 is also what upstream fixed as the security fix JDK-8386486 |
 
 US-063 (*blend a partly covered box edge under `SRC` by its coverage in the software compositor*) was filed on the
 US-062 branch and reaches `master` with it.
@@ -92,6 +92,9 @@ US-062 branch and reaches `master` with it.
 
 | ID | Story | Start |
 | --- | --- | --- |
+| [US-137](US-137-refuse-a-page-scripts-access-to-java-fields-its-method-calls-are-refused.md) | A page script can read and write Java fields of classes and packages that its method calls are refused (upstream's security fix JDK-8383209) | Now. Java only |
+| [US-135](US-135-stop-glass-windows-reading-past-an-unterminated-clipboard-file-name.md) | Windows: a clipboard or drag file list with an unterminated name makes Glass read past it (upstream's security fix JDK-8383322) | Now. Small. Before US-030 |
+| [US-136](US-136-check-the-arguments-of-a-metal-texture-upload.md) | macOS: Metal uploads pixels without checking the rectangle, and a read-only pixel buffer crashes (upstream's security fixes JDK-8389176 and JDK-8391652) | Now. Needs the Mac |
 | [US-115](US-115-fix-the-band-count-allocation-and-phases-of-the-macos-avfoundation-spectrum.md) | Audio spectrum and equalizer: wrong spectrum data on macOS, silence above 1024 bands, a possible hang when a band moves on macOS, a removed band still used (was US-115, US-117, US-118, US-120) | Now. Try the hang on the Mac first: urgent if it is real |
 | [US-114](US-114-release-everything-a-failed-gstreamer-media-creation-has-built.md) | A failed media open leaks the pipeline parts already built | Now |
 | [US-043](US-043-fix-seven-latent-defects-in-the-d3d-pipeline-cpp.md) | Seven defects in the Direct3D C++; one can crash the JVM after a failed shader creation | Now. US-047 waits for it |

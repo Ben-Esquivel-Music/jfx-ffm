@@ -67,5 +67,30 @@ final class WinTimer extends Timer {
     }
     @Override protected void _pause(long timer) {}
     @Override protected void _resume(long timer) {}
-}
 
+    /*
+     * Overrides the base class method as a non-synchronized no-op. This avoids
+     * a potential deadlock that could otherwise happen if pause() is called
+     * from a Timer callback concurrently with stop() being called from another thread.
+     * The stop() method holds the Timer monitor and won't release it until
+     * _stop() completes, so pause() cannot acquire the monitor; _stop() will not
+     * complete until the callback returns.
+     */
+    @SuppressWarnings("sync-override")
+    @Override
+    public void pause() {
+    }
+
+    /*
+     * Overrides the base class method as a non-synchronized no-op. This avoids
+     * a potential deadlock that could otherwise happen if resume() is called
+     * from a Timer callback concurrently with stop() being called from another thread.
+     * The stop() method holds the Timer monitor and won't release it until
+     * _stop() completes, so resume() cannot acquire the monitor; _stop() will not
+     * complete until the callback returns.
+     */
+    @SuppressWarnings("sync-override")
+    @Override
+    public void resume() {
+    }
+}
