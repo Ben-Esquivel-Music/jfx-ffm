@@ -25,6 +25,7 @@
 
 package com.sun.prism.es2;
 
+import com.sun.glass.ui.GlassPlatform;
 import com.sun.prism.impl.PrismSettings;
 import com.sun.javafx.PlatformUtil;
 import java.util.HashMap;
@@ -62,10 +63,11 @@ abstract class GLFactory {
 
         final String factoryClassName;
         if (PlatformUtil.isUnix()) {
-            if ("monocle".equals(PlatformUtil.getEmbeddedType()))
+            if (GlassPlatform.isMonocle()) {
                 factoryClassName = "com.sun.prism.es2.MonocleGLFactory";
-            else
+            } else {
                 factoryClassName = "com.sun.prism.es2.X11GLFactory";
+            }
         } else if (PlatformUtil.isWindows()) {
             factoryClassName = "com.sun.prism.es2.WinGLFactory";
         } else if (PlatformUtil.isMac()) {

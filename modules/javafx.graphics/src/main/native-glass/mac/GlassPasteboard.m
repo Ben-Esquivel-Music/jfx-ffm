@@ -576,7 +576,9 @@ int32_t gmac_pasteboard_get_item_as_raw_image(void *ptr, int32_t index, uint8_t 
                     if (file != nil)
                     {
                         NSURL *url = [NSURL URLWithString:file];
-                        image = [[[NSImage alloc] initByReferencingURL:url] autorelease];
+                        if ([url isFileURL]) {
+                            image = [[[NSImage alloc] initByReferencingURL:url] autorelease];
+                        }
                     }
                 }
                 if (image == nil)
@@ -586,7 +588,9 @@ int32_t gmac_pasteboard_get_item_as_raw_image(void *ptr, int32_t index, uint8_t 
                     if (file != nil)
                     {
                         NSURL *url = [NSURL URLWithString:file];
-                        image = [[[NSImage alloc] initByReferencingURL:url] autorelease];
+                        if ([url isFileURL]) {
+                            image = [[[NSImage alloc] initByReferencingURL:url] autorelease];
+                        }
                     }
                 }
 
