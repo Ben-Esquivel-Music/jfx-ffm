@@ -110,6 +110,20 @@ ClassAtomNode *DetachClassAtoms()
 }
 
 /*
+ * The one removal of the property StaticWindowProc sets. `frameMsg` is the message of the calling frame: once the
+ * WM_NCDESTROY frame has returned the system may give the HWND value to another window, whose property a later
+ * removal would strip, so a removal from any other frame is counted as late.
+ */
+void RemoveBaseWndProp(HWND hWnd, UINT frameMsg)
+{
+    GwinTestCount(GWIN_TEST_COUNTER_PROP_REMOVE);
+    if (frameMsg != WM_NCDESTROY) {
+        GwinTestCount(GWIN_TEST_COUNTER_PROP_REMOVE_LATE);
+    }
+    ::RemoveProp(hWnd, szBaseWndProp);
+}
+
+/*
  * The action ~BaseWnd posts. A recorded atom is unregistered only while it is still in the list: once
  * BaseWnd::UnregisterRetiredClasses has unregistered it the value may name another class, and under the drain lock
  * an atom missing from the list is one that was unregistered. It leaves the list only when UnregisterClass succeeds.
@@ -295,9 +309,12 @@ LRESULT CALLBACK BaseWnd::StaticWindowProc(HWND hWnd, UINT msg, WPARAM wParam, L
             // Here, not in ~BaseWnd: a window destroyed inside one of its own messages is deleted only when that
             // message returns, which can be after gwin_terminate_loop has unregistered the recorded classes.
             pThis->m_classAtomRecorded = RecordClassAtom(pThis->m_wndClassAtom);
+            // The property goes here, while the handle is still this window's, not at the delete below: a window
+            // destroyed inside one of its own messages is deleted after the system has freed the handle. The
+            // frames of the outer messages hold pThis already.
+            RemoveBaseWndProp(hWnd, msg);
         }
         if (pThis->EndMessageProcessing()) {
-            ::RemoveProp(hWnd, szBaseWndProp);
             delete pThis;
         }
         return result;

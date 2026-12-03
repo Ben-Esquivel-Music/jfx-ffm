@@ -34,8 +34,19 @@
 
 class Action {
 public:
+    Action() : m_postedTarget(NULL), m_postedOlder(NULL), m_postedNewer(NULL) {}
     virtual void Do() = 0;
     virtual ~Action() {}
+
+    /*
+     * The entry of a heap action in the posted list of GlassApplication::ExecActionLater (GlassApplication.cpp),
+     * intrusive so that linking allocates nothing and cannot fail: the toolkit window its WM_DO_ACTION_LATER was
+     * posted to, and its neighbours. While the action is listed they are read and written only under that list's
+     * lock; before it is linked and after it leaves the list only its one owner touches them.
+     */
+    HWND m_postedTarget;
+    Action *m_postedOlder;
+    Action *m_postedNewer;
 };
 
 #define ENTER_MAIN_THREAD_AND_RETURN(RetType) \
@@ -108,8 +119,8 @@ public:
      * The PUBLISHED toolkit window and thread, under the contract at sm_publicationLock: published in the
      * WM_CREATE arm, retired by RetirePublication from the WM_NCDESTROY arm or from DllMain when the toolkit
      * thread ends. Any thread may load them; a loaded HWND can be stale by the time it is used, so only
-     * PostToToolkit, ExecAction and ArmPreferencesTimer, which use it inside the shared side, may message it
-     * from another thread.
+     * PostToToolkit, ExecActionLater, ExecAction and ArmPreferencesTimer, which use it inside the shared side,
+     * may message it from another thread.
      */
     static HWND GetToolkitHWND() { return sm_toolkitHwnd.load(); }
     static DWORD GetMainThreadId() { return sm_toolkitThreadId.load(); }
@@ -162,6 +173,9 @@ public:
      * itself this is SendMessage(WM_DO_ACTION), inline and without a lock; from any other thread the action
      * is queued with SendNotifyMessage(WM_DO_ACTION_NOTIFY) inside the shared side of the publication lock
      * and waited for outside it, and RetirePublication runs down what is still queued.
+     * The WM_DO_ACTION arm runs only the action of the send of its own thread's ExecAction that is in flight,
+     * once, so on the toolkit thread this also answers false when the window sent to belongs to another thread:
+     * a toolkit created there between the thread-id compare and the pInstance read (see RetirePublication).
      */
     static bool ExecAction(Action *action);
 
@@ -174,18 +188,24 @@ public:
      * sink kept (glass_prefs_discard_deferred). On a mismatch it leaves the publication and the kept types
      * alone, so the teardown of a toolkit that is no longer published leaves the one published since running;
      * the WM_NCDESTROY caller then detaches only the records queued for its own window, and the thread-end
-     * caller detaches nothing. After the release it completes every detached record as not run. Returns
-     * whether it matched.
+     * caller detaches nothing. In the same section it detaches from the posted list (ExecActionLater) the
+     * actions posted to the window being retired, matched or not - the WM_NCDESTROY caller's window, or on a
+     * thread-end match the published HWND read before the clear - whose messages die with that window; the
+     * actions posted to any other toolkit window stay listed, and run when their messages are dispatched.
+     * After the release it completes every detached record as not run, and the WM_NCDESTROY caller deletes
+     * every detached action. Returns whether it matched.
      * DllMain calls it holding the loader lock, after the thread's FLS callbacks and glass.dll's own TLS
      * callbacks have run, so this path uses only the two atomics, pInstance, GetCurrentThreadId, the two SRW
      * locks, InterlockedExchange and SetEvent: no user32, no library load, no Java, no glass-win crate, no CRT,
      * no STRACE or ASSERT, no throw.
-     * There the GlassApplication object and what it owns leak; only the pointer is cleared.
+     * There the GlassApplication object and what it owns leak, and so do the detached actions (deleting one is
+     * a virtual call that frees through the CRT); only the pointer is cleared and the list entries detached.
      * Not covered:
      *   - TerminateThread on the toolkit thread: no DLL_THREAD_DETACH arrives, the publication stays;
      *   - a shared holder that never releases: the thread end then waits for ever, holding the loader lock;
      *   - a toolkit displaced by a second gwin_app_create whose thread ends without destroying its window: its
-     *     pending records wait for the rundown of the toolkit published then;
+     *     pending records wait for the rundown of the toolkit published then, and its posted actions stay
+     *     listed and leak;
      *   - a displaced toolkit's thread still reads the shared pInstance unguarded (ExecAction's toolkit-thread
      *     path, ArmPreferencesTimer, GetPreferencesHandle);
      *   - on the thread-end path the ended thread's Glass windows and views leak with their Java registry
@@ -199,13 +219,22 @@ public:
      * it is not NULL, PostMessage to it. Returns whether the message was posted. When `published` is not
      * NULL it receives whether a toolkit window was published, so a false return tells "no toolkit" (the
      * window was never created or is torn down) from a PostMessage that failed with the window published -
-     * the toolkit thread's posted-message queue is at its quota. The only way this library posts to the
-     * toolkit window; nothing relies on PostMessage failing for a dead handle. Any thread.
+     * the toolkit thread's posted-message queue is at its quota. With ExecActionLater the only way this
+     * library posts to the toolkit window; nothing relies on PostMessage failing for a dead handle. It refuses
+     * WM_DO_ACTION_LATER, whose arm runs only an action ExecActionLater listed, as if no toolkit window were
+     * published. Any thread.
      */
     static bool PostToToolkit(UINT msg, WPARAM wParam, LPARAM lParam, bool *published = NULL);
 
-    /* Posts WM_DO_ACTION_LATER through PostToToolkit; deletes the action when that refuses. */
-    static void ExecActionLater(Action *action);
+    /*
+     * The one post of a heap action: WM_DO_ACTION_LATER, posted in its own copy of PostToToolkit's guarded post
+     * (not a call to it), with the action linked in the posted list, for that window, before the PostMessage. The
+     * arm runs and deletes only an action it unlinks from that list for its own window, so a WM_DO_ACTION_LATER
+     * that Glass did not post is ignored. Returns whether the action was posted; when it was not, the action is
+     * deleted here, unless the WM_DO_ACTION_LATER arm took it from the list first, which only a message Glass did
+     * not post can do. Whoever unlinks an action deletes it. Any thread.
+     */
+    static bool ExecActionLater(Action *action);
 
     /*
      * What a preferences sink does when the wake it posts is refused too, with the toolkit window published
@@ -270,10 +299,10 @@ private:
     /*
      * The publication (see GetToolkitHWND) and the contract of its lock, stated here only.
      * Exclusive to publish - the WM_CREATE arm stores pInstance, the HWND, then the thread id - and to retire:
-     * RetirePublication, from the WM_NCDESTROY arm and from DllMain. Shared across one load, the pending-list
-     * link or unlink, and one PostMessage or SendNotifyMessage to the toolkit window (PostToToolkit,
-     * ExecActionFromOtherThread, ArmPreferencesTimer). Never acquired recursively. Order: this lock, then
-     * s_pendingLock (GlassApplication.cpp).
+     * RetirePublication, from the WM_NCDESTROY arm and from DllMain. Shared across one load, the link or
+     * unlink of the pending list or the posted list, and one PostMessage or SendNotifyMessage to the toolkit
+     * window (PostToToolkit, ExecActionLater, ExecActionFromOtherThread, ArmPreferencesTimer). Never acquired
+     * recursively. Order: this lock, then s_pendingLock (GlassApplication.cpp), which guards both lists.
      * A thread in DllMain may wait here while it holds the loader lock. So no holder of either side, and no
      * holder of s_pendingLock, may do anything that can wait for the loader lock: no library load, no first call
      * through a delay-load thunk (gwin_app_create resolves user32's before the first publication), no thread

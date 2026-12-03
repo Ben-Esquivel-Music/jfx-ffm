@@ -2949,13 +2949,21 @@ public final class WinGlassNativeShim {
      * answer (on Windows 10 it is then 0).
      */
     public static SentMessage sendMessageTimeout(long hwnd, int message, int timeoutMillis) {
+        return sendMessageTimeout(hwnd, message, 0L, timeoutMillis);
+    }
+
+    /**
+     * {@link #sendMessageTimeout(long, int, int)} with {@code wParam} as the message's {@code WPARAM}: a nonzero
+     * {@link SentMessage#returned()} says that the window's procedure handled the message and returned.
+     */
+    public static SentMessage sendMessageTimeout(long hwnd, int message, long wParam, int timeoutMillis) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment callState = arena.allocate(Readback.CALL_STATE);
             callState.set(JAVA_INT, Readback.LAST_ERROR_OFFSET, 0);
             MemorySegment result = arena.allocate(JAVA_LONG);
             result.set(JAVA_LONG, 0, NO_MESSAGE_RESULT);
             long returned = (long) Readback.SEND_MESSAGE_TIMEOUT_W.invokeExact(callState,
-                    MemorySegment.ofAddress(hwnd), message, 0L, 0L, SMTO_NORMAL, timeoutMillis, result);
+                    MemorySegment.ofAddress(hwnd), message, wParam, 0L, SMTO_NORMAL, timeoutMillis, result);
             return new SentMessage(returned, result.get(JAVA_LONG, 0),
                     callState.get(JAVA_INT, Readback.LAST_ERROR_OFFSET));
         } catch (Throwable t) {
@@ -4667,9 +4675,12 @@ public final class WinGlassNativeShim {
     public static final int COUNTER_USER32_RESOLVED = 14;
     public static final int COUNTER_NON_PREFS_POST = 15;
     public static final int COUNTER_ACTION_QUEUED = 16;
+    public static final int COUNTER_PROP_REMOVE = 17;
+    public static final int COUNTER_PROP_REMOVE_LATE = 18;
+    public static final int COUNTER_POSTED_UNLINK = 19;
 
     /** {@code GWIN_TEST_COUNTER_COUNT}: how many counters there are, the first index the library does not know. */
-    public static final int COUNTER_COUNT = 17;
+    public static final int COUNTER_COUNT = 20;
 
     /** {@code enum GwinTestGate}: the gate whose holder {@link #goAndRelease} releases. */
     public static final int GATE_PARK = 0;

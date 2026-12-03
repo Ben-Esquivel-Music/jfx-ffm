@@ -180,10 +180,11 @@
  * under its exclusive side in the toolkit window's WM_CREATE arm and retired under it by
  * GlassApplication::RetirePublication - from the window's WM_NCDESTROY arm, or from DllMain when the toolkit
  * thread ends with the window alive. A message for the toolkit window from another thread -
- * the post of gwin_invoke_later and of GlassApplication::ExecActionLater, and the SendNotifyMessage of a
+ * the post of GlassApplication::ExecActionLater (gwin_invoke_later's), and the SendNotifyMessage of a
  * synchronous call (gwin_invoke_and_wait, or any marshalled export) made off the toolkit thread - is sent
- * inside its shared side, which spans one load and that one call, so it reaches the toolkit window or is
- * refused, never a destroyed or recycled handle. On the thread-end path this rests on the toolkit window
+ * inside its shared side, which spans one load, the link of the action or call into its list (and its unlink
+ * when the call fails) and that one call, so it reaches the toolkit window or is refused, never a destroyed
+ * or recycled handle. On the thread-end path this rests on the toolkit window
  * outliving the DLL_THREAD_DETACH notification, which is measured, not documented. The synchronous caller
  * waits outside the lock, and the retirement releases the calls still queued. Nothing takes the lock on the
  * toolkit thread's own synchronous path.
@@ -560,7 +561,7 @@ typedef struct GwinPrefsCallbacks {
      * The sinks are the windows crate's delegates, which are agile (they answer IAgileObject and a
      * free-threaded IMarshal), so the OS may invoke a sink on the toolkit thread or directly on a thread of
      * its own; either way the sink only posts its types to the toolkit window through the
-     * guarded post of gwin_invoke_later, and the notification reaches Java asynchronously, on the
+     * guarded post (GlassApplication::PostToToolkit), and the notification reaches Java asynchronously, on the
      * toolkit thread. A sink invoked once the toolkit window is cleared posts nothing and keeps nothing.
      * When the PostMessage fails with the toolkit window published - the toolkit thread's
      * posted-message queue is at its quota - the sink keeps its types in a process-wide word and posts
@@ -799,8 +800,10 @@ GLASS_WIN_EXPORT void gwin_run_loop(int64_t launchable_id);
  * gwin_invoke_later or a cross-thread synchronous call that is inside its shared side, one PostMessage or
  * SendNotifyMessage - clears the published HWND and thread id and pInstance, releases every
  * gwin_invoke_and_wait still queued from another thread (they answer GWIN_ERR_NO_TOOLKIT, their runnables
- * not run), and the pump in gwin_run_loop returns. From then on every gwin_invoke_later and
- * gwin_invoke_and_wait is refused, also one made by the runnable that called this after it returns.
+ * not run), deletes the actions of the gwin_invoke_later calls still queued for the window, whose messages
+ * the destroy discards (their runnables not run), and the pump in gwin_run_loop returns. From then on every
+ * gwin_invoke_later and gwin_invoke_and_wait is refused, also one made by the runnable that called this after
+ * it returns.
  * Then, when DestroyWindow answers nonzero - this call destroyed the window read - it unregisters the window
  * class of every Glass window destroyed so far, the toolkit window's included: BaseWnd records a window's
  * class atom at its WM_NCDESTROY, and an atom whose UnregisterClass fails stays recorded. That step waits while
@@ -869,11 +872,12 @@ GLASS_WIN_EXPORT int32_t gwin_invoke_and_wait(int64_t runnable_id);
  * and then deletes the action. Returns immediately.
  *
  * CALLABLE FROM ANY THREAD - Glass's InvokeLaterDispatcher thread is the usual one. The post goes
- * through GlassApplication::PostToToolkit: the published HWND is loaded and posted to inside the
- * shared side of the publication lock, so a teardown on the toolkit thread waits for that one
- * PostMessage, and a post that loses the race with it is refused, not attempted - it never reaches a
- * destroyed or recycled handle (on the thread-end path see the threading paragraph at the head of this
- * header), and never becomes PostMessage(NULL, ...), which posts a thread message to the CALLER.
+ * through GlassApplication::ExecActionLater: the published HWND is loaded, the action is linked in the
+ * posted list and posted to that HWND inside the shared side of the publication lock, so a teardown on the
+ * toolkit thread waits for that one PostMessage, and a post that loses the race with it is refused, not
+ * attempted - it never reaches a destroyed or recycled handle (on the thread-end path see the threading
+ * paragraph at the head of this header), and never becomes PostMessage(NULL, ...), which posts a thread
+ * message to the CALLER.
  *
  * GWIN_OK: posted. GWIN_ERR_NO_TOOLKIT: no toolkit window is published, or PostMessage failed, or the
  * action could not be allocated; in every case nothing is posted, an allocated action is destroyed and
@@ -1390,11 +1394,12 @@ GLASS_WIN_EXPORT void gwin_view_finish_ime_composition(gwin_view_t view);
  *
  * DESTRUCTION ORDER, kept verbatim. Window.close() -> gwin_window_close -> GlassWindow::Close (which
  * can fire notify_focus_ungrab) -> ::DestroyWindow, synchronous: WM_DESTROY -> notify_destroy (Java
- * zeroes Window.ptr there), WM_NCDESTROY marks the BaseWnd dead, and when the OUTERMOST message on the
- * window returns BaseWnd::StaticWindowProc removes the prop and deletes the object: ~GlassWindow ->
- * notify_dispose. Slots CAN fire between notify_destroy and notify_dispose (the JNI global ref was
- * alive then and the Java methods ran; Window.shouldHandleEvent and the ptr == 0 guard in
- * notifyDestroy suppress their effect). Java's registry entry therefore tracks the C++ object's
+ * zeroes Window.ptr there), WM_NCDESTROY marks the BaseWnd dead, BaseWnd::StaticWindowProc removes the prop
+ * once the window procedure has handled WM_NCDESTROY, while the handle still names the window, and when the
+ * OUTERMOST message on the window returns it deletes the object: ~GlassWindow -> notify_dispose.
+ * Slots CAN fire between notify_destroy and notify_dispose (the JNI global ref was alive then and the Java
+ * methods ran; Window.shouldHandleEvent and the ptr == 0 guard in notifyDestroy suppress their effect).
+ * Java's registry entry therefore tracks the C++ object's
  * lifetime, not the peer's disposal state: inserted BEFORE gwin_window_create (the CreateWindowEx
  * failure path deletes the object - and fires notify_dispose - before create returns), removed ONLY
  * from notify_dispose, and by nobody else. The one exception is when NO GlassWindow was constructed at
@@ -3160,7 +3165,9 @@ enum GwinTestCounter {
     GWIN_TEST_COUNTER_STALE         = 3,  /* calls counted in 0..2 whose target was not the published toolkit
                                            * window just before the call */
     GWIN_TEST_COUNTER_ACTION_ALLOC  = 4,  /* heap actions handed to the post path */
-    GWIN_TEST_COUNTER_ACTION_FREE   = 5,  /* of those, deleted - after Do(), or by a refused post */
+    GWIN_TEST_COUNTER_ACTION_FREE   = 5,  /* of those, deleted - after Do(), by a refused post, or by the
+                                           * rundown of the toolkit window they were posted to, in its
+                                           * WM_NCDESTROY arm (GlassApplication::RetirePublication) */
     GWIN_TEST_COUNTER_PREFS_POST    = 6,  /* preference-sink posts that reached PostMessage, counted just before
                                            * the call, whatever it answered; the wParam 0 wake of a deferral
                                            * included */
@@ -3185,12 +3192,21 @@ enum GwinTestCounter {
                                                 * WM_PREFERENCES_CHANGED, counted just before the call: what
                                                 * counter 0 counts minus what counter 6 counts, as one value that
                                                 * one read gives */
-    GWIN_TEST_COUNTER_ACTION_QUEUED = 16       /* synchronous calls from another thread queued for the toolkit
+    GWIN_TEST_COUNTER_ACTION_QUEUED = 16,      /* synchronous calls from another thread queued for the toolkit
                                                 * window: linked in the pending list, their SendNotifyMessage
                                                 * answered nonzero; counted inside the shared side of the
                                                 * publication lock. Preference activity never counts here */
+    GWIN_TEST_COUNTER_PROP_REMOVE = 17,        /* RemoveProp(hWnd, "BaseWndProp") calls of
+                                                * BaseWnd::StaticWindowProc, counted just before the call */
+    GWIN_TEST_COUNTER_PROP_REMOVE_LATE = 18,   /* of those, the calls made in a frame whose message is not
+                                                * WM_NCDESTROY: after that frame has returned the HWND value can
+                                                * name another window */
+    GWIN_TEST_COUNTER_POSTED_UNLINK = 19       /* heap actions taken out of the posted list, whichever way: by the
+                                                * WM_DO_ACTION_LATER arm before it runs one, by a refused post, or
+                                                * by a rundown; counted once per node, inside the lock that guards
+                                                * the list */
 };
-#define GWIN_TEST_COUNTER_COUNT 17
+#define GWIN_TEST_COUNTER_COUNT 20
 
 #ifdef GLASS_WIN_TEST_HOOKS
 /*
@@ -3233,16 +3249,16 @@ GLASS_WIN_EXPORT int32_t gwin_test_event_log(int32_t* out, int32_t capacity);
 
 /*
  * TEST HOOKS. The park gate. gwin_test_park_arm(1) arms a one-shot gate for the CALLING thread: the next
- * post to the toolkit window it makes through GlassApplication::PostToToolkit (gwin_invoke_later,
- * ExecActionLater) stops inside the shared side of the publication lock, between its HWND load and its
- * PostMessage, so a teardown waits for it; it signals "parked" and waits on a kernel event until
- * gwin_test_park_release - or by itself after 120 s. Only the toolkit window's HWND being non-NULL gets
- * a post that far. It allocates, prints and loads nothing while parked. gwin_test_park_arm(0) disarms
- * and releases a parked thread, or one that has claimed the gate and not yet parked: it sets the
- * release event unconditionally, and the event stays set until the next gwin_test_park_arm(1). Re-arm
- * only after the previous armed post has returned: a re-arm resets the release event, so it must not
- * race a late claimant. Never arm on the toolkit thread. Arm answers GWIN_ERR_INVALID_ARG while a
- * thread is parked, otherwise GWIN_OK.
+ * post to the toolkit window it makes through GlassApplication::ExecActionLater (gwin_invoke_later) or
+ * GlassApplication::PostToToolkit stops inside the shared side of the publication lock, between its HWND load
+ * and its PostMessage, before an action is linked in the posted list, so a teardown waits for it; it signals
+ * "parked" and waits on a kernel event until gwin_test_park_release - or by itself after 120 s. Only the
+ * toolkit window's HWND being non-NULL gets a post that far. It allocates, prints and loads nothing while
+ * parked. gwin_test_park_arm(0) disarms and releases a parked thread, or one that has claimed the gate and
+ * not yet parked: it sets the release event unconditionally, and the event stays set until the next
+ * gwin_test_park_arm(1). Re-arm only after the previous armed post has returned: a re-arm resets the release
+ * event, so it must not race a late claimant. Never arm on the toolkit thread. Arm answers
+ * GWIN_ERR_INVALID_ARG while a thread is parked, otherwise GWIN_OK.
  * gwin_test_park_wait: 1 when a thread is parked now or parks within timeout_ms, else 0. Any thread.
  * gwin_test_park_release: GWIN_OK, or GWIN_ERR_INVALID_ARG when no thread is parked. Any thread.
  */
@@ -3263,8 +3279,11 @@ GLASS_WIN_EXPORT int32_t gwin_test_send_action_notify(int64_t wparam);
  * TEST HOOK. Removes from the CALLING thread's queue, with no window filter, every posted message in
  * WM_USER..0x7FFF (PeekMessageW with PM_REMOVE | PM_QS_POSTMESSAGE, so no sent message is dispatched) and
  * writes {hwnd, message, wparam} as three int64 per message while capacity allows. Returns the number
- * found. The actions WM_DO_ACTION_LATER messages carry are neither run nor deleted. Meant for the toolkit
- * thread after gwin_terminate_loop. GWIN_ERR_INVALID_ARG for capacity < 0, or out3 NULL with capacity > 0.
+ * found. The actions WM_DO_ACTION_LATER messages carry are neither run nor deleted here: a message removed here
+ * is never dispatched, so its action stays in the posted list until a WM_DO_ACTION_LATER naming it reaches the
+ * toolkit window it was posted to or that window's rundown deletes it, and leaks when that toolkit's thread ends
+ * without destroying the window. A reported wparam can therefore name a live action. Meant for the toolkit thread.
+ * GWIN_ERR_INVALID_ARG for capacity < 0, or out3 NULL with capacity > 0.
  */
 GLASS_WIN_EXPORT int32_t gwin_test_peek_private_messages(int64_t* out3, int32_t capacity);
 

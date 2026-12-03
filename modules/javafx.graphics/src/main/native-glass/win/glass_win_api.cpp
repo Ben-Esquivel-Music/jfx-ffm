@@ -428,8 +428,11 @@ static void RunRunnable(int64_t runnableId)
  * What ENTER_MAIN_THREAD's _MyAction was, with the JGlobalRef<jobject> replaced by the int64 id.
  * GlassApplication::WindowProc calls Do() from its WM_DO_ACTION arm (ExecAction on the toolkit thread),
  * its WM_DO_ACTION_NOTIFY arm (ExecAction from another thread) and its WM_DO_ACTION_LATER arm, and only
- * the last deletes the action afterwards - so gwin_invoke_and_wait passes a stack instance and
- * gwin_invoke_later a heap one, exactly as LEAVE_MAIN_THREAD and LEAVE_MAIN_THREAD_LATER did.
+ * the last deletes the action afterwards (a heap action that is never run is deleted by its refused post,
+ * GlassApplication::ExecActionLater, or by the rundown its toolkit window's WM_NCDESTROY runs, RetirePublication,
+ * and leaks when that toolkit's thread ends without destroying the window) - so
+ * gwin_invoke_and_wait passes a stack instance and gwin_invoke_later a heap one, exactly as LEAVE_MAIN_THREAD
+ * and LEAVE_MAIN_THREAD_LATER did.
  */
 class GwinRunnableAction : public Action {
 public:
@@ -643,12 +646,12 @@ int32_t gwin_invoke_and_wait(int64_t runnable_id)
 int32_t gwin_invoke_later(int64_t runnable_id)
 {
     // A heap action, which is what LEAVE_MAIN_THREAD_LATER built: the WM_DO_ACTION_LATER arm of
-    // GlassApplication::WindowProc deletes it after Do(), and it is deleted here when the guarded post
-    // refuses. Callable from any thread: GlassApplication::PostToToolkit loads the toolkit window and
+    // GlassApplication::WindowProc deletes it after Do(), and GlassApplication::ExecActionLater deletes it
+    // when the guarded post refuses. Callable from any thread: ExecActionLater loads the toolkit window and
     // posts to it inside the shared side of the publication lock, so the post reaches that window or is
     // refused - never a destroyed or recycled handle, and never PostMessage(NULL, ...), which would post
     // a thread message to the caller.
-    // The allocation comes first, before PostToToolkit decides whether a toolkit window exists, so it
+    // The allocation comes first, before ExecActionLater decides whether a toolkit window exists, so it
     // is new (std::nothrow): a std::bad_alloc must not leave this extern "C" export, which Java calls
     // through a downcall. An action that cannot be allocated is answered like a refused post -
     // nothing is posted and no callback arrives - and GWIN_TEST_COUNTER_ACTION_ALLOC is not counted,
@@ -657,13 +660,7 @@ int32_t gwin_invoke_later(int64_t runnable_id)
     if (action == NULL) {
         return GWIN_ERR_NO_TOOLKIT;
     }
-    GwinTestCount(GWIN_TEST_COUNTER_ACTION_ALLOC);
-    if (!GlassApplication::PostToToolkit(WM_DO_ACTION_LATER, (WPARAM) action, (LPARAM) 0)) {
-        delete action;
-        GwinTestCount(GWIN_TEST_COUNTER_ACTION_FREE);
-        return GWIN_ERR_NO_TOOLKIT;
-    }
-    return GWIN_OK;
+    return GlassApplication::ExecActionLater(action) ? GWIN_OK : GWIN_ERR_NO_TOOLKIT;
 }
 
 /*

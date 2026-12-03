@@ -53,8 +53,8 @@ SRWLOCK GlassApplication::sm_publicationLock = SRWLOCK_INIT;
  * is left when it retires the publication, or only the records of the window being destroyed when that window
  * is no longer the published one - a toolkit a second gwin_app_create displaced - and completes them after the
  * release. Neither touches a record after SetEvent: the caller's frame may be gone by then. s_pendingLock
- * guards only the list, is taken after the publication lock when both are held, and is never held across a
- * call out of this library.
+ * guards this list and the posted list below and nothing else, is held around one list operation, is taken
+ * after the publication lock when both are held, and is never held across a call out of this library.
  */
 namespace {
 
@@ -72,10 +72,35 @@ SRWLOCK s_pendingLock = SRWLOCK_INIT;
 PendingAction *s_pendingHead = NULL;
 
 /*
+ * The posted list of GlassApplication::ExecActionLater, through the links of Action: every heap action whose
+ * WM_DO_ACTION_LATER was posted and that nobody has taken yet, oldest first. An action is linked inside the
+ * shared side of the publication lock, before its PostMessage, and leaves the list when the WM_DO_ACTION_LATER
+ * arm of its window takes it, when its refused post takes it back, or when RetirePublication detaches it with
+ * its window. A message removed from the queue without a dispatch leaves its action listed until then.
+ * Posted messages are retrieved in order, so the arm finds its action at the oldest end and a refused post at
+ * the newest; a queue at its quota of posted messages does not make either walk the list.
+ */
+Action *s_postedOldest = NULL;
+Action *s_postedNewest = NULL;
+
+/*
  * The toolkit window this thread created last, until that window is destroyed: written only by the WM_CREATE
  * arm of a toolkit window and the WM_NCDESTROY arm of the window it names (GlassApplication::ThreadHasToolkitWindow).
  */
 __declspec(thread) HWND s_threadToolkitWindow = NULL;
+
+/*
+ * The innermost SendMessage(WM_DO_ACTION) of this thread's GlassApplication::ExecAction that has not returned,
+ * NULL when none: the action it carries and whether the WM_DO_ACTION arm has taken it. Only ActionSendScope
+ * writes the pointer, so a nested ExecAction gets its own and the outer one is back when it returns; DllMain
+ * never reads it.
+ */
+struct ActionSend {
+    Action *action;
+    bool taken;
+};
+
+__declspec(thread) ActionSend *s_threadActionSend = NULL;
 
 /*
  * The Glass pumps of this thread on its stack - gwin_run_loop's and EnterNestedEventLoop's, each counted by a
@@ -158,6 +183,113 @@ struct PendingCompletion {
     PendingAction *record;
     LONG state;
     ~PendingCompletion() { CompletePending(record, state); }
+};
+
+void LinkPosted(Action *action, HWND target)
+{
+    ::AcquireSRWLockExclusive(&s_pendingLock);
+    action->m_postedTarget = target;
+    action->m_postedOlder = s_postedNewest;
+    action->m_postedNewer = NULL;
+    if (s_postedNewest != NULL) {
+        s_postedNewest->m_postedNewer = action;
+    } else {
+        s_postedOldest = action;
+    }
+    s_postedNewest = action;
+    ::ReleaseSRWLockExclusive(&s_pendingLock);
+}
+
+/* Takes `node`, which is in the posted list, out of it. Caller holds s_pendingLock. */
+void RemovePostedNode(Action *node)
+{
+    if (node->m_postedOlder != NULL) {
+        node->m_postedOlder->m_postedNewer = node->m_postedNewer;
+    } else {
+        s_postedOldest = node->m_postedNewer;
+    }
+    if (node->m_postedNewer != NULL) {
+        node->m_postedNewer->m_postedOlder = node->m_postedOlder;
+    } else {
+        s_postedNewest = node->m_postedOlder;
+    }
+    node->m_postedTarget = NULL;
+    node->m_postedOlder = NULL;
+    node->m_postedNewer = NULL;
+    GwinTestCount(GWIN_TEST_COUNTER_POSTED_UNLINK);
+}
+
+/*
+ * Unlinks `candidate` when it is in the posted list with `target` as its window, looking from the newest end when
+ * `fromNewest` is true, else from the oldest. Only the list's own nodes are read and compared, so an unknown value
+ * is never dereferenced, and a window never takes an action posted to another window. The caller then owns the
+ * action.
+ */
+bool UnlinkPosted(const void *candidate, HWND target, bool fromNewest)
+{
+    bool found = false;
+    ::AcquireSRWLockExclusive(&s_pendingLock);
+    Action *node = fromNewest ? s_postedNewest : s_postedOldest;
+    while (node != NULL) {
+        if (node == candidate && node->m_postedTarget == target) {
+            RemovePostedNode(node);
+            found = true;
+            break;
+        }
+        node = fromNewest ? node->m_postedOlder : node->m_postedNewer;
+    }
+    ::ReleaseSRWLockExclusive(&s_pendingLock);
+    return found;
+}
+
+/*
+ * Unlinks every action posted to `target` and returns them as one chain through m_postedNewer, which the caller
+ * owns.
+ */
+Action *DetachPostedFor(HWND target)
+{
+    Action *detached = NULL;
+    ::AcquireSRWLockExclusive(&s_pendingLock);
+    Action *node = s_postedOldest;
+    while (node != NULL) {
+        Action *newer = node->m_postedNewer;
+        if (node->m_postedTarget == target) {
+            RemovePostedNode(node);
+            node->m_postedNewer = detached;
+            detached = node;
+        }
+        node = newer;
+    }
+    ::ReleaseSRWLockExclusive(&s_pendingLock);
+    return detached;
+}
+
+/*
+ * Names the send of one ExecAction as this thread's innermost (s_threadActionSend) for as long as it is in scope,
+ * and puts back the one it replaced when it goes out of scope, also when Do() leaves by an exception.
+ */
+class ActionSendScope {
+public:
+    explicit ActionSendScope(Action *action) : m_outer(s_threadActionSend)
+    {
+        m_send.action = action;
+        m_send.taken = false;
+        s_threadActionSend = &m_send;
+    }
+
+    ~ActionSendScope()
+    {
+        s_threadActionSend = m_outer;
+    }
+
+    bool Taken() const { return m_send.taken; }
+
+private:
+    ActionSendScope(const ActionSendScope&);
+    ActionSendScope& operator=(const ActionSendScope&);
+
+    ActionSend m_send;
+    ActionSend *const m_outer;
 };
 
 /*
@@ -256,17 +388,30 @@ LRESULT GlassApplication::WindowProc(UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
         case WM_DO_ACTION:
-        case WM_DO_ACTION_LATER:
+            // ExecAction on this thread. Only the action of this thread's innermost send in flight is run, and
+            // only once: it is marked taken before Do(). Any other WPARAM - a message another thread or process
+            // sent - is ignored and never dereferenced.
             {
-                Action * action = (Action *)wParam;
-                action->Do();
-                if (msg == WM_DO_ACTION_LATER) {
-                    delete action;
-                    GwinTestCount(GWIN_TEST_COUNTER_ACTION_FREE);
-                    // A posted message, so whichever pump dispatched it - also one that is not ours - is
-                    // where the WM_PREFERENCES_CHANGED arm would run: deliver what a sink kept.
-                    glass_prefs_run_deferred();
+                ActionSend *send = s_threadActionSend;
+                if (wParam != 0 && send != NULL && !send->taken && (WPARAM)send->action == wParam) {
+                    send->taken = true;
+                    send->action->Do();
                 }
+            }
+            return 0;
+        case WM_DO_ACTION_LATER:
+            // ExecActionLater. Only an action found in the posted list for this window is run; any other WPARAM
+            // is ignored and never dereferenced. It is unlinked first, so this arm owns it: the rundown can no
+            // longer delete it under its Do().
+            if (UnlinkPosted((const void *)wParam, GetHWND(), false)) {
+                Action *action = (Action *)wParam;
+                action->Do();
+                delete action;
+                GwinTestCount(GWIN_TEST_COUNTER_ACTION_FREE);
+                // A posted message, so whichever pump dispatched it - also one that is not ours - is
+                // where the WM_PREFERENCES_CHANGED arm would run: deliver what a sink kept. Not for an ignored
+                // message, which may be a sent one.
+                glass_prefs_run_deferred();
             }
             return 0;
         case WM_DO_ACTION_NOTIFY:
@@ -310,7 +455,8 @@ LRESULT GlassApplication::WindowProc(UINT msg, WPARAM wParam, LPARAM lParam)
             // or send that loaded it has finished by then and, when it is retired, every later one loads NULL.
             // A publication that still names this window is retired, with the preference types a sink kept for it
             // and every cross-thread call still queued; one that names a window created since is left alone, and
-            // only the calls queued for this window are released. Their actions will not run.
+            // only the calls queued for this window are released. Either way the actions posted to this window
+            // and not yet taken are deleted: the destroy discards their messages. None of these actions will run.
             // The loops of this thread end with this window (ThreadHasToolkitWindow). A window destroyed inside a
             // sent message leaves GetMessage waiting for a posted one, possibly in several Glass pumps nested on
             // this thread's stack, so the loop wake timer wakes them: its WM_TIMER is generated once nothing else
@@ -462,9 +608,10 @@ bool GlassApplication::ExecAction(Action *action)
         return false;
     }
     HWND hWnd = pInstance->GetHWND();
+    ActionSendScope send(action);
     GwinTestCountCall(GWIN_TEST_COUNTER_SEND, hWnd);
     ::SendMessage(hWnd, WM_DO_ACTION, (WPARAM)action, (LPARAM)0);
-    return true;
+    return send.Taken();
 }
 
 /*
@@ -524,11 +671,15 @@ bool GlassApplication::ExecActionFromOtherThread(Action *action)
  * because a sender loads the published HWND inside the shared side and this window is no longer published.
  * Every detached record has its message queued but not yet handled; a running record is not in the list, and
  * the WM_DO_ACTION_NOTIFY arm releases its caller when Do() returns or leaves by an exception.
+ * The posted actions are detached per window, in the same section for the same reason: DestroyWindow discards the
+ * messages posted to the window it destroys, so only that window's entries are dead, while a displaced toolkit
+ * window that lives on still dispatches its own. A running action is not in the list either: its arm unlinked it.
  */
 bool GlassApplication::RetirePublication(HWND window, DWORD threadId)
 {
     bool matched = false;
     PendingAction *detached = NULL;
+    Action *posted = NULL;
     ::AcquireSRWLockExclusive(&sm_publicationLock);
     if (window != NULL) {
         matched = sm_toolkitHwnd.load() == window;
@@ -536,6 +687,7 @@ bool GlassApplication::RetirePublication(HWND window, DWORD threadId)
         matched = threadId != 0 && sm_toolkitThreadId.load() == threadId;
     }
     if (matched) {
+        const HWND published = sm_toolkitHwnd.load();
         sm_toolkitHwnd.store(NULL);
         sm_toolkitThreadId.store(0);
         pInstance = NULL;
@@ -543,8 +695,10 @@ bool GlassApplication::RetirePublication(HWND window, DWORD threadId)
             glass_prefs_discard_deferred();
         }
         detached = DetachAllPending();
+        posted = DetachPostedFor(published);
     } else if (window != NULL) {
         detached = DetachPendingFor(window);
+        posted = DetachPostedFor(window);
     }
     ::ReleaseSRWLockExclusive(&sm_publicationLock);
 
@@ -553,12 +707,28 @@ bool GlassApplication::RetirePublication(HWND window, DWORD threadId)
         CompletePending(detached, PENDING_NOT_RUN);
         detached = next;
     }
+    // DllMain holds the loader lock: the actions it detached leak, as the header states.
+    if (window != NULL) {
+        while (posted != NULL) {
+            Action *next = posted->m_postedNewer;
+            delete posted;
+            GwinTestCount(GWIN_TEST_COUNTER_ACTION_FREE);
+            posted = next;
+        }
+    }
     return matched;
 }
 
 /* static */
 bool GlassApplication::PostToToolkit(UINT msg, WPARAM wParam, LPARAM lParam, bool *published)
 {
+    if (msg == WM_DO_ACTION_LATER) {
+        // Its arm runs only an action linked in the posted list, which only ExecActionLater links.
+        if (published != NULL) {
+            *published = false;
+        }
+        return false;
+    }
     // The shared section holds the load and one PostMessage, which runs no window procedure and no user
     // code on this thread, so its holder can never reach WM_NCDESTROY inside it.
     bool posted = false;
@@ -584,13 +754,33 @@ bool GlassApplication::PostToToolkit(UINT msg, WPARAM wParam, LPARAM lParam, boo
 }
 
 /* static */
-void GlassApplication::ExecActionLater(Action *action)
+bool GlassApplication::ExecActionLater(Action *action)
 {
     GwinTestCount(GWIN_TEST_COUNTER_ACTION_ALLOC);
-    if (!PostToToolkit(WM_DO_ACTION_LATER, (WPARAM)action, (LPARAM)0)) {
+    // A copy of PostToToolkit's section with the link and its undo in it: the rundown, which takes the exclusive side,
+    // never sees an action linked for a window whose post is still undecided. s_pendingLock is held only inside
+    // the list operations, never at the park point or across PostMessage.
+    bool posted = false;
+    bool owned = true;
+    ::AcquireSRWLockShared(&sm_publicationLock);
+    HWND hWnd = sm_toolkitHwnd.load();
+    if (hWnd != NULL) {
+        GwinTestParkPoint();
+        GwinTestCountCall(GWIN_TEST_COUNTER_POST, hWnd);
+        GwinTestCount(GWIN_TEST_COUNTER_NON_PREFS_POST);
+        LinkPosted(action, hWnd);
+        posted = ::PostMessage(hWnd, WM_DO_ACTION_LATER, (WPARAM)action, (LPARAM)0) != FALSE;
+        if (!posted) {
+            owned = UnlinkPosted(action, hWnd, true);
+        }
+    }
+    ::ReleaseSRWLockShared(&sm_publicationLock);
+
+    if (!posted && owned) {
         delete action;
         GwinTestCount(GWIN_TEST_COUNTER_ACTION_FREE);
     }
+    return posted;
 }
 
 /*
