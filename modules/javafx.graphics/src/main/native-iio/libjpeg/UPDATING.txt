@@ -6,30 +6,39 @@ It would need updating the version at top, and a major part of the
 
 2) Copy README file from the new version into OpenJFX's libjpeg source directory.
 
-3) OpenJFX imports only the JPEG library source with some exceptions.
+3) OpenJFX imports only the part of the JPEG library source that the image
+loader (javafx_iio) can execute: the decoder, without the modules listed below.
 OpenJFX does not need any other applications or tools provided by IJG libjpeg.
-Copy only the same 41 .c and 8 .h files as are already there.
+Copy only the same 19 .c and 8 .h files as are already there.
 The 'jconfig.h' file is not present in IJG source, so keep it as it is.
 
+The following 22 IJG source files are not imported. Do not copy them, and
+delete them again if an update brings them back:
+* The compressor (17 files): jcapimin.c, jcapistd.c, jccoefct.c, jccolor.c,
+  jcdctmgr.c, jchuff.c, jcinit.c, jcmainct.c, jcmarker.c, jcmaster.c,
+  jcparam.c, jcprepct.c, jcsample.c, jctrans.c, jfdctflt.c, jfdctfst.c,
+  jfdctint.c
+* The transcoder: jdtrans.c
+* The fast integer and the floating-point inverse DCT: jidctfst.c, jidctflt.c
+  (compiled out by modification 4.6)
+* The colour quantizers: jquant1.c, jquant2.c (compiled out by
+  modification 4.6)
+jdmerge.c (the merged upsampler) is used and is one of the 19 files.
+
 4) The following files contain local modifications of libjpeg for JavaFX:
-* jchuff.c
-* jcinit.c
-* jcmaster.c
-* jctrans.c
 * jdcolor.c
 * jdhuff.c
 * jdmaster.c
-* jdtrans.c
 * jerror.h
 * jmorecfg.h
 * jmemmgr.c
 
 ** The modifications are,
 4.1) Remove arithmetic encoding/decoding.
-Files: jcinit.c, jctrans.c, jdmaster.c, jdtrans.c, jerror.h, jmorecfg.h
+Files: jdmaster.c, jerror.h, jmorecfg.h
 
 4.2) Initialize arrays.
-Files: jchuff.c, jcmaster.c, jdhuff.c
+Files: jdhuff.c
 
 4.3) Add support for CMYK & YCCK jpeg color space.
 Files: jdcolor.c
@@ -43,6 +52,16 @@ Files: jdhuff.c
 
 4.5) Improve JPEG processing
 Files: jmemmgr.c
+
+4.6) Compile out the decoder modules that javafx_iio never selects.
+Files: jmorecfg.h
+DCT_IFAST_SUPPORTED, DCT_FLOAT_SUPPORTED, QUANT_1PASS_SUPPORTED and
+QUANT_2PASS_SUPPORTED are #undef'd, so that jidctfst.c, jidctflt.c, jquant1.c
+and jquant2.c are not needed. javafx_iio leaves dct_method at JDCT_ISLOW and
+quantize_colors at FALSE; quantize_colors set to TRUE now fails with
+JERR_NOT_COMPILED, and so does any other dct_method wherever the decoder uses
+an 8x8 inverse DCT (the scaled sizes always use jidctint.c).
+UPSAMPLE_MERGING_SUPPORTED stays defined, because jdmerge.c is used.
 
 5) Expand tabs to 4 spaces and remove trailing white spaces from source files.
 
