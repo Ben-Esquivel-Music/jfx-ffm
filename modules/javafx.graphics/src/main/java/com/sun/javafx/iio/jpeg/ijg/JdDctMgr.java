@@ -151,7 +151,6 @@ final class JdDctMgr {
         }
     }
 
-    /** {@code jinit_inverse_dct}. */
     static void jinitInverseDct(JpegDecompress cinfo) {
         JdDctMgr idct = new JdDctMgr();
         cinfo.idct = idct;

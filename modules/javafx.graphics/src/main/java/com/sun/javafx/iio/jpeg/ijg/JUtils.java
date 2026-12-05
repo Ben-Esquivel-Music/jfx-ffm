@@ -138,7 +138,6 @@ final class JUtils {
         }
     }
 
-    /** {@code jcopy_block_row}: copies {@code numBlocks} blocks of coefficients. */
     static void jcopyBlockRow(short[] inputRow, int inputOffset, short[] outputRow, int outputOffset, int numBlocks) {
         System.arraycopy(inputRow, inputOffset, outputRow, outputOffset, numBlocks * JConsts.DCTSIZE2);
     }

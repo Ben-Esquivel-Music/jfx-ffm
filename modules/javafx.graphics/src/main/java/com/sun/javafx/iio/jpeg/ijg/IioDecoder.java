@@ -97,7 +97,6 @@ public final class IioDecoder {
         }
     }
 
-    /** {@code iio_init_source}. */
     void initSource() {
         nextInputByte = 0;
         bytesInBuffer = 0;
@@ -182,7 +181,6 @@ public final class IioDecoder {
         }
     }
 
-    /** {@code iio_marker_is_icc}. */
     private static boolean markerIsIcc(JpegSavedMarker marker) {
         byte[] data = marker.data;
         return marker.marker == IIO_ICC_MARKER

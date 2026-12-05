@@ -56,7 +56,6 @@ final class JdMainct {
     /** Row groups available to the post-processor. */
     int rowgroupsAvail;
 
-    /** {@code start_pass_main}: initialises for a processing pass. */
     void startPassMain(JpegDecompress cinfo, int passMode) {
         switch (passMode) {
             case JConsts.JBUF_PASS_THRU -> rowgroupCtr[0] = rowgroupsAvail;
@@ -79,7 +78,6 @@ final class JdMainct {
                 outRowsAvail);
     }
 
-    /** {@code jinit_d_main_controller}. */
     static void jinitDMainController(JpegDecompress cinfo, boolean needFullBuffer) {
         JdMainct mainp = new JdMainct();
         cinfo.main = mainp;

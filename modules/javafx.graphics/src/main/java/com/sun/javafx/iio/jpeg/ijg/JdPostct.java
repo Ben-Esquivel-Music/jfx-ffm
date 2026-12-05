@@ -47,7 +47,6 @@ package com.sun.javafx.iio.jpeg.ijg;
  */
 final class JdPostct {
 
-    /** {@code start_pass_dpost}. */
     void startPassDpost(JpegDecompress cinfo, int passMode) {
         switch (passMode) {
             case JConsts.JBUF_PASS_THRU -> {
@@ -68,7 +67,6 @@ final class JdPostct {
         }
     }
 
-    /** {@code jinit_d_post_controller}. */
     static void jinitDPostController(JpegDecompress cinfo) {
         JdPostct post = new JdPostct();
         cinfo.post = post;

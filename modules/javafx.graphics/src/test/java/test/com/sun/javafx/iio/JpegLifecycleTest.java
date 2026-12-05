@@ -30,14 +30,18 @@ import com.sun.javafx.iio.ImageLoadListener;
 import com.sun.javafx.iio.ImageLoader;
 import com.sun.javafx.iio.ImageMetadata;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
@@ -164,12 +168,12 @@ public class JpegLifecycleTest {
      * <p>
      * This is the one form of "load called twice" that can be tested in-process, and it is the
      * interesting one: the metadata callback is delivered by the loader itself, before the decoder
-     * starts, so the lock rejects the second entry before the decoder is touched. It also shows the
-     * flaw in the lock's placement - {@code accessLock.lock()} sits outside the {@code try}, so this
-     * exception skips the {@code finally}, and the loader is left locked for ever. {@code dispose}
-     * tests {@code isLocked} first, so this loader can never be disposed and its decoder is never
-     * released; it goes only when the loader itself becomes unreachable. That is the current
-     * behaviour; it is pinned, not fixed.
+     * starts, so the lock rejects the second entry before the decoder is touched. The exception
+     * leaves the outer {@code load} before its decode {@code try}, so it is not wrapped; the outer
+     * {@code load} still unlocks and disposes on its way out. A loader left locked would refuse the
+     * further {@code load} below with the same {@code IllegalStateException}, and {@code dispose}
+     * would skip it because it tests {@code isLocked} first, so its decoder would never be released.
+     * One unlocked but not disposed would decode instead.
      */
     @Test
     void aRecursiveLoadFromTheMetadataCallbackIsRejected() throws IOException {
@@ -180,6 +184,74 @@ public class JpegLifecycleTest {
                 () -> loader.load(0, 0, 0, true, true, 1, 1),
                 "re-entering load from a listener must be rejected");
         assertEquals("Recursive loading is not allowed.", thrown.getMessage());
+        assertSpent(loader);
+    }
+
+    /**
+     * A listener's own exception from the metadata callback leaves {@code load} as that very
+     * object, not wrapped like a failure of the decode, and the loader is unlocked and disposed
+     * all the same. The listener throws only once, so the further {@code load} is decided by the
+     * loader's state alone.
+     */
+    @Test
+    void aListenerThrowingFromTheMetadataCallbackLeavesTheLoaderSpent() throws IOException {
+        ImageLoader loader = JpegTestSupport.newLoader(fixture);
+        RuntimeException failure = new RuntimeException("thrown by the metadata listener");
+        loader.addListener(new ThrowingMetadataListener(failure));
+
+        RuntimeException thrown = assertThrows(RuntimeException.class,
+                () -> loader.load(0, 0, 0, true, true, 1, 1),
+                "a listener's exception from the metadata callback must abort the load");
+        assertSame(failure, thrown, () -> "load must throw the listener's own exception unchanged,"
+                + " but threw " + thrown);
+        assertSpent(loader);
+    }
+
+    /**
+     * An {@code Error} from a listener, such as an {@code OutOfMemoryError}, takes the same way out
+     * as a {@code RuntimeException}; without this test only the {@code RuntimeException} half of
+     * that way out would be checked.
+     */
+    @Test
+    void anErrorThrownFromTheMetadataCallbackLeavesTheLoaderSpent() throws IOException {
+        ImageLoader loader = JpegTestSupport.newLoader(fixture);
+        ListenerError failure = new ListenerError();
+        loader.addListener(new ThrowingMetadataListener(failure));
+
+        ListenerError thrown = assertThrows(ListenerError.class,
+                () -> loader.load(0, 0, 0, true, true, 1, 1),
+                "a listener's error from the metadata callback must abort the load");
+        assertSame(failure, thrown, () -> "load must throw the listener's own error unchanged, but threw " + thrown);
+        assertSpent(loader);
+    }
+
+    /**
+     * A listener that re-enters {@code load} from the metadata callback and catches the refusal
+     * itself must leave the outer {@code load} undisturbed: the refused inner call never held the
+     * lock, so it must neither release the outer call's lock nor dispose its decoder. The outer
+     * {@code load} then decodes exactly what a plain decode of the fixture does.
+     */
+    @Test
+    void aRecursiveLoadRefusedAndCaughtByTheListenerLeavesTheOuterLoadIntact() throws IOException {
+        ImageLoader loader = JpegTestSupport.newLoader(fixture);
+        SwallowingReentrantListener listener = new SwallowingReentrantListener();
+        loader.addListener(listener);
+
+        ImageFrame frame;
+        try {
+            frame = loader.load(0, 0, 0, true, true, 1, 1);
+        } finally {
+            loader.dispose();
+        }
+
+        assertEquals(1, listener.failures.size(), () -> "the listener must have re-entered exactly once,"
+                + " but recorded " + listener.failures);
+        IllegalStateException refusal = assertInstanceOf(IllegalStateException.class, listener.failures.get(0),
+                () -> "the inner load must be refused by the lock, but failed with " + listener.failures.get(0));
+        assertEquals("Recursive loading is not allowed.", refusal.getMessage());
+        assertNotNull(frame, "the outer load must decode");
+        assertArrayEquals(JpegTestSupport.decode(fixture, JpegTestSupport.FULL).pixels(),
+                JpegTestSupport.pixels(frame), "the outer load must decode what a plain decode does");
     }
 
     /**
@@ -211,6 +283,18 @@ public class JpegLifecycleTest {
                 "load must have unlocked and disposed on its way out, even failing from a callback");
         assertNotNull(JpegTestSupport.decode(fixture, JpegTestSupport.FULL),
                 "a failure inside a callback must not leave the decoder unusable for everyone else");
+    }
+
+    /**
+     * {@code loader} is unlocked and disposed: a further {@code load} gets past the lock and finds
+     * no decoder, and {@code dispose} is a no-op.
+     */
+    private static void assertSpent(ImageLoader loader) {
+        IOException thrown = assertThrows(IOException.class,
+                () -> loader.load(0, 0, 0, true, true, 1, 1),
+                "a load that failed before the decode must leave the loader unlocked and disposed");
+        assertEquals("Invalid JPEG decoder handle", thrown.getMessage());
+        assertDoesNotThrow(loader::dispose, "a spent loader must still be disposable");
     }
 
     /**
@@ -259,6 +343,80 @@ public class JpegLifecycleTest {
                 // and letting it escape as an unchecked exception would hide which one happened.
                 throw new IllegalStateException("the recursive load failed with an IOException"
                         + " instead of being refused by the lock", e);
+            }
+        }
+    }
+
+    /** Thrown by a listener; not a JDK error type, so it cannot be mistaken for a real JVM failure. */
+    private static final class ListenerError extends Error {
+
+        ListenerError() {
+            super("thrown by the metadata listener");
+        }
+    }
+
+    /** Throws the given exception or error from the first metadata callback and from no other. */
+    private static final class ThrowingMetadataListener implements ImageLoadListener {
+
+        private final RuntimeException exception;
+        private final Error error;
+        private boolean threw;
+
+        ThrowingMetadataListener(RuntimeException exception) {
+            this.exception = exception;
+            this.error = null;
+        }
+
+        ThrowingMetadataListener(Error error) {
+            this.exception = null;
+            this.error = error;
+        }
+
+        @Override
+        public void imageLoadProgress(ImageLoader loader, float percentageComplete) {
+        }
+
+        @Override
+        public void imageLoadWarning(ImageLoader loader, String message) {
+        }
+
+        @Override
+        public void imageLoadMetaData(ImageLoader loader, ImageMetadata metadata) {
+            if (threw) {
+                return;
+            }
+            threw = true;
+            if (exception != null) {
+                throw exception;
+            }
+            throw error;
+        }
+    }
+
+    /** Re-enters {@code load} from the first metadata callback and records, instead of throwing, its failure. */
+    private static final class SwallowingReentrantListener implements ImageLoadListener {
+
+        private final List<Exception> failures = new ArrayList<>();
+        private boolean reentered;
+
+        @Override
+        public void imageLoadProgress(ImageLoader loader, float percentageComplete) {
+        }
+
+        @Override
+        public void imageLoadWarning(ImageLoader loader, String message) {
+        }
+
+        @Override
+        public void imageLoadMetaData(ImageLoader loader, ImageMetadata metadata) {
+            if (reentered) {
+                return;
+            }
+            reentered = true;
+            try {
+                loader.load(0, 0, 0, true, true, 1, 1);
+            } catch (IOException | RuntimeException e) {
+                failures.add(e);
             }
         }
     }

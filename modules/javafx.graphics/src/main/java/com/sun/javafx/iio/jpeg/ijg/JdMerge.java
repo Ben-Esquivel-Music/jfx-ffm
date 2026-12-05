@@ -101,7 +101,6 @@ final class JdMerge {
     /** {@code merged_2v_upsample}'s {@code work_ptrs}. */
     private final byte[][] workPtrs = new byte[2][];
 
-    /** {@code FIX(x)}. */
     private static int fix(double x) {
         return (int) (x * (1L << SCALEBITS) + 0.5);
     }
@@ -157,7 +156,6 @@ final class JdMerge {
         }
     }
 
-    /** {@code start_pass_merged_upsample}. */
     void startPassMergedUpsample(JpegDecompress cinfo) {
         spareFull = false;
         rowsToGo = cinfo.outputHeight;

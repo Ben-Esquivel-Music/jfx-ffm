@@ -72,7 +72,6 @@ final class JdCoefct {
     int mcuCtr;
     /** Counts MCU rows within the iMCU row. */
     int mcuVertOffset;
-    /** Number of such rows needed. */
     int mcuRowsPerIMcuRow;
 
     /** The {@code MCU_buffer} block pointers: block {@code i} is at {@code mcuOffset[i]} of {@code mcuArray[i]}. */
@@ -99,7 +98,6 @@ final class JdCoefct {
     int consumeData;
     int decompressData;
 
-    /** Calls the selected {@code consume_data} method. */
     int consumeDataDispatch(JpegDecompress cinfo) {
         if (consumeData == DUMMY_CONSUME_DATA) {
             return dummyConsumeData(cinfo);
@@ -107,7 +105,6 @@ final class JdCoefct {
         return consumeData(cinfo);
     }
 
-    /** Calls the selected {@code decompress_data} method. */
     int decompressDataDispatch(JpegDecompress cinfo, byte[][][] outputBuf) {
         return switch (decompressData) {
             case DECOMPRESS_ONEPASS -> decompressOnepass(cinfo, outputBuf);
@@ -134,7 +131,6 @@ final class JdCoefct {
         mcuVertOffset = 0;
     }
 
-    /** {@code start_input_pass}. */
     void startInputPass(JpegDecompress cinfo) {
         cinfo.inputIMcuRow = 0;
         startIMcuRow(cinfo);

@@ -88,7 +88,6 @@ final class JMemMgr {
      * (case 4)" therefore comes at that flush, and an error earlier in the stream is reported instead.
      */
     static final class JVirtBarray {
-        /** Total virtual array height. */
         int rowsInArray;
         /** Width of the array and of the window. */
         int blocksperrow;
@@ -379,7 +378,6 @@ final class JMemMgr {
         }
     }
 
-    /** {@code self_destruct}. */
     void selfDestruct() {
         for (int pool = JConsts.JPOOL_NUMPOOLS - 1; pool >= JConsts.JPOOL_PERMANENT; pool--) {
             freePool(pool);

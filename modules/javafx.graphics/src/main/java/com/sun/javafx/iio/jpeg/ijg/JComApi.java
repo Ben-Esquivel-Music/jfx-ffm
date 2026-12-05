@@ -107,7 +107,6 @@ final class JComApi {
     private JComApi() {
     }
 
-    /** {@code jpeg_abort}. */
     static void jpegAbort(JpegDecompress cinfo) {
         if (cinfo.mem == null) {
             return;
@@ -119,7 +118,6 @@ final class JComApi {
         cinfo.markerList = null;
     }
 
-    /** {@code jpeg_destroy}. */
     static void jpegDestroy(JpegDecompress cinfo) {
         if (cinfo.mem != null) {
             cinfo.mem.selfDestruct();
@@ -128,12 +126,10 @@ final class JComApi {
         cinfo.globalState = 0;
     }
 
-    /** {@code jpeg_alloc_quant_table}. */
     static JQuantTbl jpegAllocQuantTable() {
         return new JQuantTbl();
     }
 
-    /** {@code jpeg_alloc_huff_table}. */
     static JHuffTbl jpegAllocHuffTable() {
         return new JHuffTbl();
     }

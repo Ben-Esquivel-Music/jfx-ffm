@@ -8,14 +8,14 @@
   equal the normal path's, compile the fast path out, so US-045 has less to port.
 - **Done when:** Part 1: the new images decode identically on Windows and WSL and a test proves each reaches the fast
   path. No native source changes in part 1.
-- **State:** Part 1 implemented 2026-12-05 together with US-045, not committed: 28 test images reach the fast path,
+- **State:** Part 1 implemented 2026-12-05 and committed with US-045 (PR #82): 28 test images reach the fast path,
   their results are pinned and the same on Windows and WSL Linux, and a test shows which decodes take it. Part 2 is
   not taken: US-045 ported the fast path to Java and then deleted the whole C library.
 - **Left to do (owner):** nothing of its own; it is committed with US-045 and set to Done with it.
 
-**Status:** 🔷 Part 1 implemented (2026-12-05, Windows and WSL Linux), not committed, on branch
-`US-045-US-054-java-jpeg-decoder` at `6961528525`; part 2 not taken. What is left is under "In short". The status
-before the implementation:
+**Status:** 🔷 Part 1 implemented (2026-12-05, Windows and WSL Linux), committed with US-045 as `f4843fe3e0` on
+branch `US-045-US-054-java-jpeg-decoder` (PR #82, open); part 2 not taken. What is left is under "In short". The
+status before the implementation:
 📋 Ready (filed 2026-10-01 from the PR review of US-044, which found the path live and untested, and
 from an independent review of that correction; read: `jdmaster.c:20-532`, `jdinput.c:40-354`, `jdmerge.c`,
 `jdsample.c:60-341`, `jdcolor.c:186-230,716-760,795-808`, `jdmarker.c:325-392`,

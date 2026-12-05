@@ -184,7 +184,6 @@ final class JdHuff {
     final int[] huffsize = new int[257];
     final int[] huffcode = new int[257];
 
-    /** Calls the selected {@code decode_mcu} method. */
     void decodeMcuDispatch(JpegDecompress cinfo, short[][] mcuData, int[] mcuOffset) {
         switch (decodeMcu) {
             case DECODE_MCU -> decodeMcu(cinfo, mcuData, mcuOffset, JUtils.jpeg_natural_order, DCTSIZE2);
@@ -694,7 +693,6 @@ final class JdHuff {
         return k + 1;
     }
 
-    /** {@code start_pass_huff_decoder}: initialises for a Huffman-compressed scan. */
     void startPassHuffDecoder(JpegDecompress cinfo) {
         if (cinfo.progressiveMode) {
             JdHuffProg.startPassProgressive(this, cinfo);
@@ -767,7 +765,6 @@ final class JdHuff {
         return order[rows - 1][cols - 1];
     }
 
-    /** {@code jinit_huff_decoder}. */
     static void jinitHuffDecoder(JpegDecompress cinfo) {
         JdHuff entropy = new JdHuff();
         cinfo.entropy = entropy;

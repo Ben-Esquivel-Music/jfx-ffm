@@ -69,7 +69,6 @@ final class JdSample {
     final int[] hExpand = new int[JConsts.MAX_COMPONENTS];
     final int[] vExpand = new int[JConsts.MAX_COMPONENTS];
 
-    /** {@code start_pass_upsample}. */
     void startPassUpsample(JpegDecompress cinfo) {
         nextRowOut = cinfo.maxVSampFactor;
         rowsToGo = cinfo.outputHeight;

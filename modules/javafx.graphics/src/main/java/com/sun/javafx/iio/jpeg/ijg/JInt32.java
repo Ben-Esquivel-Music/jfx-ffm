@@ -66,7 +66,6 @@ final class JInt32 {
         return IS_32 ? ((int) v) >> n : v >> n;
     }
 
-    /** Division of two INT32 values. */
     static long div(long a, long b) {
         return IS_32 ? (int) a / (int) b : a / b;
     }

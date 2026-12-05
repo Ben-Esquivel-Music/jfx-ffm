@@ -96,7 +96,7 @@ public class JPEGImageLoader extends ImageLoaderImpl {
             int colorSpaceCode,
             int outColorSpaceCode,
             int numComponents,
-            byte[] iccData) {
+            byte[] iccData) throws IOException {
         this.inWidth = width;
         this.inHeight = height;
         this.inColorSpaceCode = colorSpaceCode;
@@ -132,12 +132,11 @@ public class JPEGImageLoader extends ImageLoaderImpl {
                         this.outImageType = ImageType.RGBA_PRE;
                         break;
                     default:
-                        assert false;
+                        throw new IOException("Unsupported JPEG component count: " + numComponents);
                 }
                 break;
             default:
-                assert false;
-                break;
+                throw new IOException("Unsupported JPEG color space: " + outColorSpaceCode);
         }
     }
 
@@ -212,17 +211,28 @@ public class JPEGImageLoader extends ImageLoaderImpl {
 
         accessLock.lock();
 
-        // Determine output image dimensions.
-        int[] widthHeight = ImageTools.computeDimensions(
-            inWidth, inHeight, (int)(w * imagePixelScale), (int)(h * imagePixelScale), preserveAspectRatio);
-        int width = widthHeight[0];
-        int height = widthHeight[1];
+        int width;
+        int height;
+        ImageMetadata md;
+        // A listener may throw from the metadata callback. The loader is then spent, as after the decode,
+        // but the listener's exception is passed on unchanged rather than wrapped like a decode failure.
+        try {
+            // Determine output image dimensions.
+            int[] widthHeight = ImageTools.computeDimensions(
+                inWidth, inHeight, (int)(w * imagePixelScale), (int)(h * imagePixelScale), preserveAspectRatio);
+            width = widthHeight[0];
+            height = widthHeight[1];
 
-        ImageMetadata md = new ImageMetadata(null, true,
-                null, null, null, null, null,
-                width, height, null, null, null);
+            md = new ImageMetadata(null, true,
+                    null, null, null, null, null,
+                    width, height, null, null, null);
 
-        updateImageMetadata(md);
+            updateImageMetadata(md);
+        } catch (RuntimeException | Error e) {
+            accessLock.unlock();
+            dispose();
+            throw e;
+        }
 
         ByteBuffer buffer = null;
 

@@ -222,7 +222,6 @@ final class JdMaster {
         cinfo.inputctl.startInputPass(cinfo);
     }
 
-    /** {@code prepare_for_output_pass}: sets up for an output pass. */
     void prepareForOutputPass(JpegDecompress cinfo) {
         cinfo.idct.startPass(cinfo);
         cinfo.coef.startOutputPass(cinfo);
@@ -238,7 +237,6 @@ final class JdMaster {
         cinfo.main.startPassMain(cinfo, JConsts.JBUF_PASS_THRU);
     }
 
-    /** {@code finish_output_pass}. */
     void finishOutputPass(JpegDecompress cinfo) {
         passNumber++;
     }

@@ -124,7 +124,6 @@ final class JdColor {
     int[] gYTab;
     int[] bYTab;
 
-    /** {@code FIX(x)}. */
     private static int fix(double x) {
         return (int) (x * (1L << SCALEBITS) + 0.5);
     }
@@ -226,7 +225,6 @@ final class JdColor {
         }
     }
 
-    /** {@code build_rgb_y_table}: the tables of the RGB to Y conversion. */
     private void buildRgbYTable() {
         rYTab = new int[MAXJSAMPLE + 1];
         gYTab = new int[MAXJSAMPLE + 1];
@@ -239,7 +237,6 @@ final class JdColor {
         }
     }
 
-    /** {@code rgb_gray_convert}. */
     private void rgbGrayConvert(JpegDecompress cinfo, byte[][][] inputBuf, int[] inputRowOffset, int inputRow,
             byte[][] outputBuf, int outputRow, int numRows) {
         int[] rytab = rYTab;
@@ -286,7 +283,6 @@ final class JdColor {
         }
     }
 
-    /** {@code rgb1_gray_convert}. */
     private void rgb1GrayConvert(JpegDecompress cinfo, byte[][][] inputBuf, int[] inputRowOffset, int inputRow,
             byte[][] outputBuf, int outputRow, int numRows) {
         int[] rytab = rYTab;
@@ -312,7 +308,6 @@ final class JdColor {
         }
     }
 
-    /** {@code rgb_convert}. */
     private static void rgbConvert(JpegDecompress cinfo, byte[][][] inputBuf, int[] inputRowOffset, int inputRow,
             byte[][] outputBuf, int outputRow, int numRows) {
         int numCols = cinfo.outputWidth;
@@ -365,7 +360,6 @@ final class JdColor {
                 cinfo.outputWidth);
     }
 
-    /** {@code gray_rgb_convert}. */
     private static void grayRgbConvert(JpegDecompress cinfo, byte[][][] inputBuf, int[] inputRowOffset,
             int inputRow, byte[][] outputBuf, int outputRow, int numRows) {
         int numCols = cinfo.outputWidth;

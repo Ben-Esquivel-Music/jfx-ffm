@@ -80,7 +80,6 @@ final class JdApiMin {
         cinfo.globalState = JConsts.DSTATE_START;
     }
 
-    /** {@code jpeg_destroy_decompress}. */
     static void jpegDestroyDecompress(JpegDecompress cinfo) {
         JComApi.jpegDestroy(cinfo);
     }

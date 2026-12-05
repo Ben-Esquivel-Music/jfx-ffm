@@ -131,7 +131,6 @@ final class JdMarker {
     final int[] dhtBits = new int[17];
     final int[] dhtHuffval = new int[256];
 
-    /** {@code INPUT_BYTE}. */
     static int inputByte(JpegDecompress cinfo) {
         IioDecoder src = cinfo.iio;
         if (src.bytesInBuffer == 0) {
@@ -147,7 +146,6 @@ final class JdMarker {
         return v + inputByte(cinfo);
     }
 
-    /** {@code get_soi}. */
     private static void getSoi(JpegDecompress cinfo) {
         if (cinfo.marker.sawSoi) {
             throw cinfo.err.errexit(JError.JERR_SOI_DUPLICATE);
@@ -171,7 +169,6 @@ final class JdMarker {
         cinfo.marker.sawSoi = true;
     }
 
-    /** {@code get_sof}. */
     private static void getSof(JpegDecompress cinfo, boolean isBaseline, boolean isProg, boolean isArith) {
         cinfo.isBaseline = isBaseline;
         cinfo.progressiveMode = isProg;
@@ -236,7 +233,6 @@ final class JdMarker {
         cinfo.marker.sawSof = true;
     }
 
-    /** {@code get_sos}. */
     private static void getSos(JpegDecompress cinfo) {
         if (!cinfo.marker.sawSof) {
             throw cinfo.err.errexits(JError.JERR_SOF_BEFORE, "SOS");
@@ -301,7 +297,6 @@ final class JdMarker {
         }
     }
 
-    /** {@code get_dht}. */
     private static void getDht(JpegDecompress cinfo) {
         int[] bits = cinfo.marker.dhtBits;
         int[] huffval = cinfo.marker.dhtHuffval;
@@ -425,7 +420,6 @@ final class JdMarker {
         }
     }
 
-    /** {@code get_dri}. */
     private static void getDri(JpegDecompress cinfo) {
         int length = input2Bytes(cinfo);
 
@@ -633,7 +627,6 @@ final class JdMarker {
         }
     }
 
-    /** {@code reset_marker_reader}. */
     void resetMarkerReader(JpegDecompress cinfo) {
         cinfo.compInfo = null;
         cinfo.inputScanNumber = 0;
@@ -658,7 +651,6 @@ final class JdMarker {
         marker.resetMarkerReader(cinfo);
     }
 
-    /** {@code jpeg_save_markers}. */
     static void jpegSaveMarkers(JpegDecompress cinfo, int markerCode, int lengthLimit) {
         JdMarker marker = cinfo.marker;
 

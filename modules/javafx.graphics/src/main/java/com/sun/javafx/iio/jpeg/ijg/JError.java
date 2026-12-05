@@ -408,26 +408,22 @@ final class JError {
         }
     }
 
-    /** {@code reset_error_mgr}. */
     void resetErrorMgr() {
         numWarnings = 0;
         msgCode = 0;
     }
 
-    /** {@code ERREXIT}. */
     JpegError errexit(int code) {
         msgCode = code;
         return new JpegError();
     }
 
-    /** {@code ERREXIT1}. */
     JpegError errexit1(int code, int p1) {
         msgCode = code;
         msgParmI[0] = p1;
         return new JpegError();
     }
 
-    /** {@code ERREXIT2}. */
     JpegError errexit2(int code, int p1, int p2) {
         msgCode = code;
         msgParmI[0] = p1;
@@ -435,7 +431,6 @@ final class JError {
         return new JpegError();
     }
 
-    /** {@code ERREXIT4}. */
     JpegError errexit4(int code, int p1, int p2, int p3, int p4) {
         msgCode = code;
         msgParmI[0] = p1;
@@ -445,27 +440,23 @@ final class JError {
         return new JpegError();
     }
 
-    /** {@code ERREXITS}. */
     JpegError errexits(int code, String str) {
         msgCode = code;
         msgParmS = str.length() > JMSG_STR_PARM_MAX ? str.substring(0, JMSG_STR_PARM_MAX) : str;
         return new JpegError();
     }
 
-    /** {@code WARNMS}. */
     void warnms(int code) {
         msgCode = code;
         emitMessage(-1);
     }
 
-    /** {@code WARNMS1}. */
     void warnms1(int code, int p1) {
         msgCode = code;
         msgParmI[0] = p1;
         emitMessage(-1);
     }
 
-    /** {@code WARNMS2}. */
     void warnms2(int code, int p1, int p2) {
         msgCode = code;
         msgParmI[0] = p1;
