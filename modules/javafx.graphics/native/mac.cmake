@@ -106,7 +106,7 @@ set(JFX_CC_OPTIONS
     "$<$<CONFIG:Debug>:-DDEBUG>"
     "$<$<NOT:$<CONFIG:Debug>>:-O3;-DNDEBUG>")
 
-# Gradle dynamicLinkFlags (CMake adds -dynamiclib itself); used by glass, iio,
+# Gradle dynamicLinkFlags (CMake adds -dynamiclib itself); used by glass,
 # prismES2 and prismMTL.
 set(JFX_FRAMEWORK_LINK_LIBS
     "-framework AppKit"
@@ -195,15 +195,6 @@ add_jfx_library(prismMTL
     SOURCE_DIRS "${GRAPHICS_SRC}/native-prism-mtl"
     INCLUDE_DIRS "${GENSRC_DIR}/mtl-headers"
     COMPILE_OPTIONS ${JFX_CC_OPTIONS} -DMACOSX -Werror=objc-method-access
-    LINK_LIBS ${JFX_FRAMEWORK_LINK_LIBS})
-
-# ---------------------------------------------------------------------------
-# libjavafx_iio.dylib
-# ---------------------------------------------------------------------------
-add_jfx_library(iio
-    OUTPUT_NAME javafx_iio
-    SOURCE_DIRS "${GRAPHICS_SRC}/native-iio" "${GRAPHICS_SRC}/native-iio/libjpeg"
-    COMPILE_OPTIONS ${JFX_CC_OPTIONS}
     LINK_LIBS ${JFX_FRAMEWORK_LINK_LIBS})
 
 # ---------------------------------------------------------------------------

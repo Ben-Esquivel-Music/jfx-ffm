@@ -84,7 +84,6 @@ public class JpegDecodeParityTest {
 
     @BeforeAll
     static void loadCorpusAndGoldens() {
-        JpegNatives.require();
         goldens = JpegGoldens.load();
         List<String> images = JpegGoldens.splitList(goldens.require("images"));
         List<String> missing = new ArrayList<>(JpegTestSupport.REQUIRED_IMAGES);
@@ -179,6 +178,34 @@ public class JpegDecodeParityTest {
         assertEquals(new TreeSet<>(expected), new TreeSet<>(captured),
                 "the golden file covers a different set of (image, variant) pairs than this test"
                         + " decodes; a case is either untested or untestable. " + provenance());
+    }
+
+    /**
+     * The members listed as known platform divergences are exactly those whose goldens are kept once per
+     * {@code INT32} width, and every such golden is there for both widths. A member is listed when the C
+     * built with a 32-bit {@code INT32} (Windows) decodes it differently from the C built with a 64-bit
+     * one (Linux, macOS); the decoder that replaces the C has to reproduce each platform's own values.
+     */
+    @Test
+    void theKnownPlatformDivergencesAreExactlyTheMembersKeptPerWidth() {
+        Set<String> members = new TreeSet<>();
+        for (String key : goldens.perWidthKeys()) {
+            String member = null;
+            for (String name : corpus.keySet()) {
+                if (key.startsWith("decode." + name + ".") || key.startsWith("events." + name)) {
+                    member = member == null || name.length() > member.length() ? name : member;
+                }
+            }
+            members.add(member == null ? key : member);
+            for (int width : JpegGoldens.WIDTHS) {
+                if (goldens.raw(JpegGoldens.widthKey(key, width)) == null) {
+                    fail(key + " is kept per INT32 width but has no golden for a " + width + "-bit INT32. "
+                            + provenance());
+                }
+            }
+        }
+        assertEquals(new TreeSet<>(JpegCoverageCorpus.PLATFORM_DIVERGENCES), members,
+                "the members whose goldens are kept per INT32 width are not the listed platform divergences");
     }
 
     /**

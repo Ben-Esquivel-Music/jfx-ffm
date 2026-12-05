@@ -47,7 +47,7 @@ final class MacGlassNatives {
     static final String LIBRARY_FILE = System.mapLibraryName("glass");
 
     private static final List<String> SIBLING_FILES = List.of(System.mapLibraryName("prism_mtl"),
-            System.mapLibraryName("javafx_iio"), System.mapLibraryName("prism_es2"));
+            System.mapLibraryName("prism_es2"));
 
     private MacGlassNatives() {
     }

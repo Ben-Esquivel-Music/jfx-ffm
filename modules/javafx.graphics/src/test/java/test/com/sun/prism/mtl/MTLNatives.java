@@ -46,8 +46,8 @@ final class MTLNatives {
 
     static final String LIBRARY_FILE = System.mapLibraryName("prism_mtl");
 
-    private static final List<String> SIBLING_FILES = List.of(System.mapLibraryName("javafx_iio"),
-            System.mapLibraryName("glass"), System.mapLibraryName("prism_es2"));
+    private static final List<String> SIBLING_FILES = List.of(System.mapLibraryName("glass"),
+            System.mapLibraryName("prism_es2"));
 
     private MTLNatives() {
     }

@@ -30,9 +30,11 @@ import com.sun.javafx.iio.ImageMetadata;
 import com.sun.javafx.iio.ImageStorage.ImageType;
 import com.sun.javafx.iio.common.ImageLoaderImpl;
 import com.sun.javafx.iio.common.ImageTools;
+import com.sun.javafx.iio.jpeg.ijg.IioCallbacks;
+import com.sun.javafx.iio.jpeg.ijg.IioDecoder;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.foreign.MemorySegment;
+import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 
 public class JPEGImageLoader extends ImageLoaderImpl {
@@ -51,35 +53,15 @@ public class JPEGImageLoader extends ImageLoaderImpl {
     public static final int JCS_YCCA = 10;         // PhotoYCC-Alpha
     public static final int JCS_YCCK = 11;         // Y/Cb/Cr/K
     /**
-     * The IJG library decoder for this reader, an opaque handle owned by the
-     * javafx_iio library. It is assigned in the constructor and then is passed
-     * in to every JPEGNative call. It is set to NULL by dispose to avoid
-     * disposing twice.
+     * The IJG decoder for this reader. It is assigned in the constructor and
+     * set to null by dispose to avoid disposing twice.
      */
-    private MemorySegment decoder = MemorySegment.NULL;
+    private IioDecoder decoder;
     /**
      * The stream the decoder pulls compressed bytes from, through the read and
-     * skip callbacks of {@link JPEGNative}.
+     * skip methods of {@link Callbacks}.
      */
     private final InputStream input;
-    /**
-     * Scratch array for the read callback, sized to the decoder's request; the
-     * per-reader stream buffer the JNI decoder kept.
-     */
-    private byte[] streamBuffer;
-    /**
-     * The exception a callback caught while native code was on the stack. The
-     * callback returns an error to the decoder instead of throwing, the
-     * decoder aborts, and {@link JPEGNative} rethrows this from the downcall.
-     */
-    private Throwable pendingUpcallFailure;
-    /**
-     * This loader's registration under the process-wide callback table of
-     * {@link JPEGNative}: the id the decoder hands back as {@code user}.
-     * Registered before the decoder is created, unregistered after it is
-     * disposed.
-     */
-    private final JPEGNative.Callbacks callbacks;
     /** Set from the image header read by the decoder */
     private int inWidth;
     /** Set from the image header read by the decoder */
@@ -168,44 +150,11 @@ public class JPEGImageLoader extends ImageLoaderImpl {
     }
 
     /*
-     * Called by the decoder's update_progress callback (see JPEGNative), once
-     * per scanline before it is read and once more with the output height.
+     * Called by the decoder's progress callback, once per scanline before it
+     * is read and once more with the output height.
      */
     void updateImageProgress(int outLinesDecoded) {
         updateImageProgress(100.0F * outLinesDecoded / outHeight);
-    }
-
-    /*
-     * Called by the decoder's emit_warning callback (see JPEGNative). The
-     * message is null when the stream ended before the EOI marker.
-     */
-    void emitDecoderWarning(String message) {
-        emitWarning(message);
-    }
-
-    /* The stream the decoder's read and skip callbacks pull from. */
-    InputStream stream() {
-        return input;
-    }
-
-    /* Scratch for the read callback, holding at least capacity bytes. */
-    byte[] streamBuffer(int capacity) {
-        if (streamBuffer == null || streamBuffer.length < capacity) {
-            streamBuffer = new byte[capacity];
-        }
-        return streamBuffer;
-    }
-
-    /* Stashes the exception a callback caught; the decoder is aborting. */
-    void setPendingUpcallFailure(Throwable failure) {
-        pendingUpcallFailure = failure;
-    }
-
-    /* Takes the stashed exception, leaving the slot empty. */
-    Throwable takePendingUpcallFailure() {
-        Throwable failure = pendingUpcallFailure;
-        pendingUpcallFailure = null;
-        return failure;
     }
 
     JPEGImageLoader(InputStream input) throws IOException {
@@ -214,7 +163,6 @@ public class JPEGImageLoader extends ImageLoaderImpl {
             throw new IllegalArgumentException("input == null!");
         }
         this.input = input;
-        this.callbacks = JPEGNative.register(this);
 
         try {
             initDecompressor();
@@ -223,7 +171,7 @@ public class JPEGImageLoader extends ImageLoaderImpl {
             throw e;
         }
 
-        if (this.decoder.address() == 0L) {
+        if (this.decoder == null) {
             dispose();
             throw new IOException("Unable to initialize JPEG decompressor");
         }
@@ -234,12 +182,11 @@ public class JPEGImageLoader extends ImageLoaderImpl {
      * leaves the header width 0, for which no input attributes are set.
      */
     private void initDecompressor() throws IOException {
-        JPEGNative.Header header = JPEGNative.create(this, callbacks);
-        this.decoder = header.decoder();
-        if (header.width() != 0) {
-            setInputAttributes(header.width(), header.height(),
-                    header.jpegColorSpace(), header.outColorSpace(),
-                    header.numComponents(), JPEGNative.iccProfile(decoder));
+        this.decoder = IioDecoder.create(new Callbacks());
+        if (decoder.imageWidth() != 0) {
+            setInputAttributes(decoder.imageWidth(), decoder.imageHeight(),
+                    decoder.jpegColorSpace(), decoder.outColorSpace(),
+                    decoder.numComponents(), decoder.iccProfile());
         }
     }
 
@@ -247,12 +194,10 @@ public class JPEGImageLoader extends ImageLoaderImpl {
     public synchronized void dispose() {
         if(!accessLock.isLocked() && !isDisposed) {
             isDisposed = true;
-            if (decoder.address() != 0L) {
-                JPEGNative.dispose(decoder);
-                decoder = MemorySegment.NULL;
+            if (decoder != null) {
+                decoder.dispose();
+                decoder = null;
             }
-            // Only now: the id must resolve for as long as a downcall on the decoder can call back.
-            callbacks.unregister();
         }
     }
 
@@ -282,8 +227,13 @@ public class JPEGImageLoader extends ImageLoaderImpl {
         ByteBuffer buffer = null;
 
         int outNumComponents;
+        // Holds the coefficient arrays of a multi-scan image; confined to this thread for the one decode.
+        Arena arena = Arena.ofConfined();
         try {
-            JPEGNative.Geometry geometry = JPEGNative.startDecompression(this, decoder,
+            if (decoder == null) {
+                throw new IOException("Invalid JPEG decoder handle");
+            }
+            IioDecoder.Geometry geometry = decoder.startDecompression(arena,
                     outColorSpaceCode, width, height);
             setOutputAttributes(geometry.width(), geometry.height());
             outNumComponents = geometry.components();
@@ -301,7 +251,7 @@ public class JPEGImageLoader extends ImageLoaderImpl {
 
             byte[] array = new byte[scanlineStride*outHeight];
             buffer = ByteBuffer.wrap(array);
-            JPEGNative.decompress(this, decoder, listeners != null && !listeners.isEmpty(), array);
+            decoder.decompress(listeners != null && !listeners.isEmpty(), array);
         } catch (IOException e) {
             throw e;
         } catch (Throwable t) {
@@ -309,6 +259,7 @@ public class JPEGImageLoader extends ImageLoaderImpl {
         } finally {
             accessLock.unlock();
             dispose();
+            arena.close();
         }
 
         if (buffer == null) {
@@ -327,6 +278,30 @@ public class JPEGImageLoader extends ImageLoaderImpl {
 
         return new ImageFrame(outImageType, buffer,
                 width, height, width * outNumComponents, imagePixelScale, md);
+    }
+
+    /** The decoder's view of this loader: the stream, the warnings and the progress. */
+    private final class Callbacks implements IioCallbacks {
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            return input.read(buffer, offset, length);
+        }
+
+        @Override
+        public long skip(long count) throws IOException {
+            return input.skip(count);
+        }
+
+        @Override
+        public void emitWarning(String message) {
+            JPEGImageLoader.this.emitWarning(message);
+        }
+
+        @Override
+        public void updateProgress(int scanline) {
+            updateImageProgress(scanline);
+        }
     }
 
     private static class Lock {

@@ -28,6 +28,7 @@ package test.com.sun.javafx.iio;
 import com.sun.javafx.iio.ImageLoader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.BeforeAll;
@@ -47,12 +48,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Drives the decoder from {@code InputStream}s that behave badly in every way the contract permits,
  * and pins what comes out.
  * <p>
- * This is the part of the decoder a migration is most likely to break. The stream is not read by
- * Java: libjpeg pulls from it through the {@code read} and {@code skip} slots of the decoder's
- * callback table, upcall stubs that call {@code InputStream.read} and {@code InputStream.skip} from
- * inside a {@code setjmp} scope, several C frames below the Java call.
+ * This is the part of the decoder a rewrite is most likely to break. The loader does not read the
+ * stream itself: the decoder's source manager pulls from it, calling {@code InputStream.read} and
+ * {@code InputStream.skip} from inside libjpeg's marker reader and entropy decoder, several frames
+ * below {@code load}.
  * A short read, a zero-length read, an early end of stream and a thrown {@code IOException} each
- * take a different route out of that scope, and only one of them is an error. Getting the callback
+ * take a different route out of the decoder, and only one of them is an error. Getting the callback
  * mechanism right but the exhaustion cases wrong produces a decoder that works on files and
  * misbehaves on sockets.
  * <p>
@@ -85,7 +86,6 @@ public class JpegStreamCallbackTest {
 
     @BeforeAll
     static void decodeReference() throws IOException {
-        JpegNatives.require();
         fixture = JpegTestSupport.writeJpeg(JpegTestSupport.noisePattern(160, 120, 20260101L),
                 0.95f, false);
         assertTrue(fixture.length > 2 * ONE_BUFFER, () -> "the fixture must span several buffer"
@@ -108,7 +108,7 @@ public class JpegStreamCallbackTest {
 
     /**
      * A stream that never returns more than seven bytes at a time decodes to exactly the same image.
-     * The C fills its buffer from whatever a single {@code read} returns and carries on, so short
+     * The source manager fills its buffer from whatever a single {@code read} returns and carries on, so short
      * reads are a normal event, not an error - which is what makes reading from a socket work.
      */
     @Test
@@ -121,6 +121,7 @@ public class JpegStreamCallbackTest {
         };
         Decoded decoded = JpegTestSupport.decode(stream, JpegTestSupport.FULL, null);
         assertSameImage(reference, decoded, "seven-byte reads");
+        assertEquals(0, stream.badRequests, "every read must ask for one whole buffer at offset 0");
         // A stream that filled the 4096-byte buffer every time would be read about
         // fixture.length / 4096 times; a tenth of the file's length in calls is far past anything a
         // whole-buffer reader could produce, and leaves room for the decoder stopping at EOI rather
@@ -134,7 +135,7 @@ public class JpegStreamCallbackTest {
     /**
      * <b>Behaviour pin, not a specification.</b> {@code InputStream.read(byte[], int, int)} is
      * allowed to return 0 only when the requested length is 0, so a stream that returns 0 here is
-     * misbehaving - but {@code imageio_fill_input_buffer} tests {@code ret <= 0} and treats the two
+     * misbehaving - but {@code IioDecoder.fillInputBuffer} tests {@code ret <= 0} and treats the two
      * alike: it warns, fabricates an {@code FF D9} EOI marker, and lets libjpeg finish the image from
      * what it already has. The decode therefore succeeds, with a truncated picture and a warning,
      * rather than failing.
@@ -157,8 +158,8 @@ public class JpegStreamCallbackTest {
         assertEquals(afterEof.warnings(), afterZero.warnings(),
                 "a read returning 0 must warn exactly as an end of stream does");
         assertTrue(afterZero.warnings().contains(null), () -> "the source manager reports a missing"
-                + " EOI by passing an int 0 through a String parameter, so a null warning is what"
-                + " arrives; see JpegWarningOrderTest for why that is pinned rather than fixed."
+                + " EOI with a null message, so a null warning is what arrives; see"
+                + " JpegWarningOrderTest for why that is pinned rather than fixed."
                 + " Warnings were " + afterZero.warnings());
     }
 
@@ -191,12 +192,10 @@ public class JpegStreamCallbackTest {
      * An {@code IOException} thrown while the entropy-coded data is being read comes back out of
      * {@code load} as the very same object.
      * <p>
-     * The route it takes is the reason this test exists. The exception is thrown by Java code called
-     * from C, inside libjpeg's {@code setjmp} scope; the {@code read} stub catches it, stashes it in
-     * the loader's pending slot and returns an error; the source manager calls {@code error_exit},
-     * which {@code longjmp}s out of libjpeg to the {@code setjmp} of the same {@code iio_decompress}
-     * call, which reports {@code IIO_ERR_PENDING} rather than a JPEG error; {@code JPEGNative} takes
-     * the stashed exception back out of the slot, and {@code JPEGImageLoader.load} rethrows it
+     * The route it takes is the reason this test exists. The exception is thrown by the stream deep
+     * inside libjpeg's entropy decoder; the source manager wraps it in an unchecked carrier that passes
+     * through the decoder's frames, {@code IioDecoder.decompress} takes the stream's exception back out
+     * of the carrier rather than reporting a JPEG error, and {@code JPEGImageLoader.load} rethrows it
      * unchanged. Preserving the identity - not merely the type - is what
      * {@code assertSame} is for: an implementation that wraps, replaces or reorders it would still
      * throw {@code IOException} and would still be a change.
@@ -215,8 +214,7 @@ public class JpegStreamCallbackTest {
     /**
      * The same, one stage earlier: a failure during header parsing surfaces from the constructor,
      * because that is where {@code initDecompressor} reads. The loader is disposed on the way out,
-     * so the native decompressor is not leaked - and, in particular, the JVM is still alive to run
-     * the next assertion.
+     * so the decoder is released.
      */
     @Test
     void anIOExceptionFromTheFirstReadPropagatesUnchanged() {
@@ -230,9 +228,9 @@ public class JpegStreamCallbackTest {
     }
 
     /**
-     * The same, at the stage in between: a failure inside {@code iio_start_decompression}. For a
+     * The same, at the stage in between: a failure inside {@code IioDecoder.startDecompression}. For a
      * baseline image that call reads nothing - the entropy-coded data is pulled scanline by scanline
-     * from {@code iio_decompress} - so it takes a progressive image, all of whose scans libjpeg
+     * from {@code IioDecoder.decompress} - so it takes a progressive image, all of whose scans libjpeg
      * consumes inside {@code jpeg_start_decompress}, to make the stream fail there. The exception
      * comes back out of {@code load} as the same object, and before any progress was reported: the
      * listener has seen the metadata and nothing else, which is how this test tells its stage apart
@@ -262,7 +260,7 @@ public class JpegStreamCallbackTest {
 
     /**
      * <b>Behaviour pin, not a specification.</b> {@code InputStream.skip} may skip fewer bytes than
-     * asked, and {@code imageio_skip_input_data} does not loop: it calls {@code skip} once and
+     * asked, and {@code IioDecoder.skipInputData} does not loop: it calls {@code skip} once and
      * accepts whatever it gets. The bytes that were not skipped are then read as if they were the
      * next marker, and libjpeg's marker scanner discards them as "extraneous bytes before marker" -
      * a warning, not an error - so the image still decodes, byte for byte, as it would have.
@@ -293,6 +291,7 @@ public class JpegStreamCallbackTest {
         assertTrue(stream.skips > 0, "the fixture's comment segment should have forced a call to"
                 + " InputStream.skip; without one this test proves nothing");
         assertSameImage(commentReference, decoded, "a skip that skips 100 bytes at a time");
+        assertEquals(1, stream.skips, "the source manager calls skip once and accepts a short skip");
         assertEquals(List.of(), listener.warnings(), () -> "a short skip must not change what the"
                 + " application sees: the bytes the stream failed to skip are read back and"
                 + " discarded by libjpeg's marker scanner while the constructor is still parsing the"
@@ -303,7 +302,7 @@ public class JpegStreamCallbackTest {
     /**
      * The {@code skip} callback's first failure branch: {@code InputStream.skip} returns 0. The source
      * manager treats it as the stream ending ({@code ret <= 0}): it warns of the missing EOI - the
-     * {@code null} warning, {@code emit_warning(NULL)} - fabricates an {@code FF D9} marker and lets
+     * {@code null} warning - fabricates an {@code FF D9} marker and lets
      * libjpeg finish from what it has. To watch that from a listener the skip has to happen after
      * {@code load} attached one, so the fixture is progressive with the 8 KB comment placed between its
      * first and second scans: libjpeg consumes every scan of a progressive image inside
@@ -352,8 +351,8 @@ public class JpegStreamCallbackTest {
      * <b>Behaviour pin.</b> The same zero skip one stage earlier: over {@code withComment} the comment
      * precedes SOF, so the synthetic EOI arrives inside {@code jpeg_read_header}, which was asked not to
      * require an image ({@code jpeg_read_header(cinfo, FALSE)}) and answers
-     * {@code JPEG_HEADER_TABLES_ONLY}. The C pushes the buffer back and hands over a decoder whose header
-     * is all zero; the constructor keeps it and sets no input attributes; the missing-EOI warning went to
+     * {@code JPEG_HEADER_TABLES_ONLY}. The decoder drops what is left in its buffer and hands over a header
+     * that is all zero; the constructor keeps it and sets no input attributes; the missing-EOI warning went to
      * a loader that had no listener yet. What a caller sees is a loader that constructs and then cannot
      * load: {@code jpeg_read_header} reset the object with {@code jpeg_abort} on the way out, so
      * {@code jpeg_start_decompress} refuses with {@code JERR_BAD_STATE} in {@code DSTATE_START} (200).
@@ -378,10 +377,9 @@ public class JpegStreamCallbackTest {
     }
 
     /**
-     * The {@code skip} callback's second failure branch: {@code InputStream.skip} throws. The stub catches
-     * the exception, stashes it in the loader's pending slot and returns the {@code -2} sentinel
-     * ({@code IIO_READ_ERROR}); the source manager aborts through {@code error_exit}, the downcall reports
-     * {@code IIO_ERR_PENDING}, and the same object comes back out. Over {@code withComment} the comment
+     * The {@code skip} callback's second failure branch: {@code InputStream.skip} throws. The source
+     * manager carries the exception out of libjpeg unchanged, the decode is abandoned, and the same object
+     * comes back out. Over {@code withComment} the comment
      * precedes SOS, so the skip runs inside {@code jpeg_read_header} and the exception surfaces from the
      * constructor, through {@code initDecompressor}, which disposes the loader on the way out.
      */
@@ -398,10 +396,40 @@ public class JpegStreamCallbackTest {
     }
 
     /**
+     * <b>Behaviour pin.</b> A first read that ends exactly where a comment segment ends leaves the buffer
+     * holding exactly the count libjpeg then asks {@code IioDecoder.skipInputData} to skip, and a count the
+     * buffer holds is skipped there ({@code ret >= numBytes}): the stream is never asked to skip. Taking the
+     * other branch at this boundary would ask the stream to skip 0 bytes, read the 0 it answers as the end
+     * of the stream and end the header as tables-only, so the loader could not load.
+     */
+    @Test
+    void aReadEndingExactlyWhereASkippedSegmentEndsDecodesAsAPlainStream() throws IOException {
+        byte[] jpeg = JpegTestSupport.insertAfterFirstSegment(
+                JpegTestSupport.writeJpeg(JpegTestSupport.rgbPattern(64, 48), JpegTestSupport.QUALITY, false),
+                JpegTestSupport.commentSegment(100));
+        int commentEnd = endOfFirstComment(jpeg);
+        int rest = jpeg.length - commentEnd;
+        assertTrue(rest <= ONE_BUFFER, () -> "the second read must take the rest of the file, but "
+                + rest + " bytes follow the comment");
+        Decoded plain = JpegTestSupport.decode(new Fixture(jpeg), JpegTestSupport.FULL, null);
+
+        RecordingListener listener = new RecordingListener();
+        FirstReadEndsAt stream = new FirstReadEndsAt(jpeg, commentEnd);
+        Decoded decoded = JpegTestSupport.decode(stream, JpegTestSupport.FULL, listener);
+
+        assertSameImage(plain, decoded, "a first read that ends where the skipped comment ends");
+        assertEquals(List.of(), listener.warnings(), "a valid file read in two pieces must not warn");
+        assertEquals(List.of("read(0," + ONE_BUFFER + ")=" + commentEnd, "read(0," + ONE_BUFFER + ")=" + rest),
+                stream.calls, "the comment is skipped inside the buffer, so the stream sees no skip, and the"
+                        + " second read starts right after the comment");
+    }
+
+    /**
      * <b>Behaviour pin.</b> A stream that claims to have read more than it was asked for is clamped
-     * to the buffer length rather than believed - {@code if (ret > sb->bufferLength) ret =
-     * sb->bufferLength;} - so the decoder never reads past the end of its own buffer. The clamp is
-     * one line, easy to lose in a rewrite, and losing it reads uninitialised memory into the image.
+     * to the buffer length rather than believed - {@code if (ret > IIO_STREAMBUF_SIZE) ret =
+     * IIO_STREAMBUF_SIZE;} in {@code IioDecoder.fillInputBuffer} - so the decoder never reads past the
+     * end of its own buffer. The clamp is one line, easy to lose in a rewrite, and losing it reads bytes
+     * the stream never delivered into the image.
      */
     @Test
     void aReadThatOverstatesItsCountIsClamped() throws IOException {
@@ -439,6 +467,7 @@ public class JpegStreamCallbackTest {
         assertEquals(0, stream.availableCalls, "the decoder must not consult available()");
         assertEquals(0, stream.singleByteReads, "the decoder must not use the single-byte read()");
         assertEquals(0, stream.closeCalls, "the decoder must not close a stream it did not open");
+        assertEquals(0, stream.badRequests, "every read must ask for one whole buffer at offset 0");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -478,6 +507,19 @@ public class JpegStreamCallbackTest {
         return out;
     }
 
+    /** The offset just past the first COM segment of {@code jpeg}, found by walking the segments from SOI. */
+    private static int endOfFirstComment(byte[] jpeg) {
+        int at = 2;
+        while (at + 3 < jpeg.length && (jpeg[at] & 0xFF) == 0xFF) {
+            int end = at + 2 + (((jpeg[at + 2] & 0xFF) << 8) | (jpeg[at + 3] & 0xFF));
+            if ((jpeg[at + 1] & 0xFF) == 0xFE) {
+                return end;
+            }
+            at = end;
+        }
+        throw new AssertionError("no COM segment among the marker segments that follow SOI");
+    }
+
     /**
      * A plain, correct stream over a byte array that counts what the decoder does to it. Subclasses
      * override {@link #transfer} to misbehave; overriding that rather than
@@ -493,6 +535,7 @@ public class JpegStreamCallbackTest {
         int skips;
         int availableCalls;
         int closeCalls;
+        int badRequests;
 
         Fixture(byte[] data) {
             this.data = data;
@@ -507,6 +550,9 @@ public class JpegStreamCallbackTest {
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
             arrayReads++;
+            if (offset != 0 || length != ONE_BUFFER) {
+                badRequests++;
+            }
             return transfer(buffer, offset, length);
         }
 
@@ -627,6 +673,40 @@ public class JpegStreamCallbackTest {
         public long skip(long count) throws IOException {
             skips++;
             throw failure;
+        }
+    }
+
+    /** Ends its first read at {@code firstEnd} and records every read and skip with what it returned. */
+    private static final class FirstReadEndsAt extends Fixture {
+
+        private final int firstEnd;
+        private boolean firstRead = true;
+        final List<String> calls = new ArrayList<>();
+
+        FirstReadEndsAt(byte[] data, int firstEnd) {
+            super(data);
+            this.firstEnd = firstEnd;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            int count = super.read(buffer, offset, length);
+            calls.add("read(" + offset + "," + length + ")=" + count);
+            return count;
+        }
+
+        @Override
+        protected int transfer(byte[] buffer, int offset, int length) {
+            int limit = firstRead ? Math.min(length, firstEnd) : length;
+            firstRead = false;
+            return super.transfer(buffer, offset, limit);
+        }
+
+        @Override
+        public long skip(long count) throws IOException {
+            long skipped = super.skip(count);
+            calls.add("skip(" + count + ")=" + skipped);
+            return skipped;
         }
     }
 }

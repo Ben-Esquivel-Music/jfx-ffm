@@ -338,13 +338,6 @@ if(INCLUDE_ES2)
 endif()
 
 # ---------------------------------------------------------------------------
-# javafx_iio.dll
-# ---------------------------------------------------------------------------
-add_jfx_library(iio
-    OUTPUT_NAME javafx_iio
-    SOURCE_DIRS "${GRAPHICS_SRC}/native-iio" "${GRAPHICS_SRC}/native-iio/libjpeg")
-
-# ---------------------------------------------------------------------------
 # Pixel shader .obj resources bundled into javafx-graphics.jar
 # ---------------------------------------------------------------------------
 set(SHADER_OBJS)

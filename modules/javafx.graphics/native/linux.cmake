@@ -228,11 +228,3 @@ if(JFX_BUILD_ES2_MONOCLE)
         COMPILE_OPTIONS -DLINUX -DIS_EGLFB ${JFX_C_STRICT_OPTIONS}
         LINK_LIBS PkgConfig::GLESV2)
 endif()
-
-# ---------------------------------------------------------------------------
-# libjavafx_iio.so
-# ---------------------------------------------------------------------------
-add_jfx_library(iio
-    OUTPUT_NAME javafx_iio
-    SOURCE_DIRS "${GRAPHICS_SRC}/native-iio" "${GRAPHICS_SRC}/native-iio/libjpeg"
-    COMPILE_OPTIONS ${JFX_C_STRICT_OPTIONS} -fvisibility=hidden)
