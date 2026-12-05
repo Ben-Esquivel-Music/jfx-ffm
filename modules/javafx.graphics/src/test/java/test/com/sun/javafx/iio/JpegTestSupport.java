@@ -53,8 +53,12 @@ import java.util.function.Function;
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageTypeSpecifier;
 import javax.imageio.ImageWriter;
+import javax.imageio.metadata.IIOMetadata;
+import javax.imageio.metadata.IIOMetadataNode;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
+import org.w3c.dom.Node;
 
 /**
  * Shared fixtures for the JPEG parity tests: corpus synthesis, decode helpers, the recording
@@ -148,11 +152,48 @@ public final class JpegTestSupport {
     static final Variant W40H30_SMOOTH = new Variant("w40h30smooth", 40, 30, true, true);
     static final Variant W40H30_ROUGH = new Variant("w40h30rough", 40, 30, true, false);
 
+    /**
+     * Every decode of corpus member {@code image} the goldens record: its natural size first (for
+     * {@link #BASELINE} also the three variants captured before the others), then 1/2, 1/4 and 1/8 of
+     * the size its frame header declares, each where that size has at least as many pixels each way as
+     * the denominator. The request is {@code floor(W/d)} by {@code floor(H/d)} with
+     * {@code preserveAspectRatio} off, so that {@code ImageTools.computeDimensions} passes it through
+     * untouched and both ratios {@code IioDecoder.startDecompression} compares are at most 1/d and above 1/(2d):
+     * libjpeg is asked for exactly 1/d.
+     */
     static List<Variant> variantsFor(String image) {
+        List<Variant> variants = new ArrayList<>();
+        variants.add(FULL);
         if (BASELINE.equals(image)) {
-            return List.of(FULL, HALF, W40H30_SMOOTH, W40H30_ROUGH);
+            variants.addAll(List.of(HALF, W40H30_SMOOTH, W40H30_ROUGH));
         }
-        return List.of(FULL);
+        int[] size = JpegCoverageCorpus.scaledSize(image);
+        if (size != null) {
+            for (int denominator : JpegSmartScaleCorpus.DENOMINATORS) {
+                if (size[0] >= denominator && size[1] >= denominator) {
+                    variants.add(new Variant("scale1of" + denominator, size[0] / denominator,
+                            size[1] / denominator, false, true));
+                }
+            }
+        }
+        return List.copyOf(variants);
+    }
+
+    /** The variants whose listener callbacks the golden records: all of them. */
+    static List<Variant> eventVariantsFor(String image) {
+        return variantsFor(image);
+    }
+
+    /** {@code events.<name>} for the natural-size decode, {@code events.<name>.<variant>} otherwise. */
+    static String eventsKey(String image, Variant variant) {
+        return variant.equals(FULL) ? "events." + image : "events." + image + "." + variant.name();
+    }
+
+    /** The corpus members that are cut short or corrupt and therefore warn; every other one must not. */
+    static boolean mayWarn(String image) {
+        JpegSmartScaleCorpus.Member member = JpegSmartScaleCorpus.member(image);
+        return TRUNCATED.equals(image) || (member != null && member.shape().mayWarn())
+                || JpegCoverageCorpus.mayWarn(image);
     }
 
     /** What a successful decode produced, reduced to the things a golden can pin. */
@@ -165,6 +206,32 @@ public final class JpegTestSupport {
 
     static ImageLoader newLoader(InputStream stream) throws IOException {
         return JPEGImageLoaderFactory.getInstance().createImageLoader(stream);
+    }
+
+    /** Makes a loader that reads {@code stream}, as {@link #newLoader(InputStream)} does. */
+    @FunctionalInterface
+    interface LoaderFactory {
+        ImageLoader create(InputStream stream) throws IOException;
+    }
+
+    /** {@link #decode(InputStream, Variant, ImageLoadListener)} with the loader {@code factory} makes. */
+    static Decoded decode(InputStream stream, Variant variant, ImageLoadListener listener, LoaderFactory factory)
+            throws IOException {
+        ImageLoader loader = factory.create(stream);
+        try {
+            if (listener != null) {
+                loader.addListener(listener);
+            }
+            ImageFrame frame = loader.load(0, variant.width(), variant.height(),
+                    variant.preserveAspectRatio(), variant.smooth(), 1, 1);
+            if (frame == null) {
+                throw new IOException("load returned null");
+            }
+            return new Decoded(frame.getImageType(), frame.getWidth(), frame.getHeight(),
+                    frame.getStride(), pixels(frame));
+        } finally {
+            loader.dispose();
+        }
     }
 
     static Decoded decode(byte[] jpeg, Variant variant) throws IOException {
@@ -374,14 +441,33 @@ public final class JpegTestSupport {
     }
 
     static byte[] writeJpeg(BufferedImage image, float quality, boolean progressive) {
-        return write(new IIOImage(image, null, null), quality, progressive);
+        return write(image, null, quality, progressive, 0, 0, 0);
     }
 
     static byte[] writeJpeg(Raster raster, float quality) {
-        return write(new IIOImage(raster, null, null), quality, false);
+        return write(null, raster, quality, false, 0, 0, 0);
     }
 
-    private static byte[] write(IIOImage image, float quality, boolean progressive) {
+    /**
+     * A sequential JPEG of {@code image} whose first (luma) component has the sampling factors
+     * {@code lumaH} by {@code lumaV}. The writer subsamples by the factors of the frame header in the
+     * image metadata it is given, so the default metadata is written with only those two changed.
+     */
+    static byte[] writeJpeg(BufferedImage image, float quality, int lumaH, int lumaV) {
+        return write(image, null, quality, false, lumaH, lumaV, 0);
+    }
+
+    /**
+     * A JPEG of {@code image} with a DRI marker of {@code restartInterval} MCUs, so that the writer puts an
+     * RSTn marker into the entropy data after every that many MCUs, in every scan.
+     */
+    static byte[] writeJpegWithRestarts(BufferedImage image, float quality, boolean progressive,
+            int restartInterval) {
+        return write(image, null, quality, progressive, 0, 0, restartInterval);
+    }
+
+    private static byte[] write(BufferedImage image, Raster raster, float quality, boolean progressive,
+            int lumaH, int lumaV, int restartInterval) {
         Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
         if (!writers.hasNext()) {
             throw new IllegalStateException("this JDK has no JPEG writer, so the corpus cannot be"
@@ -394,12 +480,16 @@ public final class JpegTestSupport {
             param.setCompressionQuality(quality);
             param.setProgressiveMode(
                     progressive ? ImageWriteParam.MODE_DEFAULT : ImageWriteParam.MODE_DISABLED);
+            IIOMetadata metadata = lumaH == 0 && restartInterval == 0 ? null
+                    : imageMetadata(writer, param, image, lumaH, lumaV, restartInterval);
+            IIOImage written = image != null ? new IIOImage(image, null, metadata)
+                    : new IIOImage(raster, null, null);
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             // MemoryCacheImageOutputStream, not ImageIO.createImageOutputStream: no temp-file cache,
             // so generation does not depend on a writable java.io.tmpdir.
             try (MemoryCacheImageOutputStream out = new MemoryCacheImageOutputStream(bytes)) {
                 writer.setOutput(out);
-                writer.write(null, image, param);
+                writer.write(null, written, param);
             }
             return bytes.toByteArray();
         } catch (IOException e) {
@@ -407,6 +497,48 @@ public final class JpegTestSupport {
         } finally {
             writer.dispose();
         }
+    }
+
+    private static IIOMetadata imageMetadata(ImageWriter writer, ImageWriteParam param, BufferedImage image,
+            int lumaH, int lumaV, int restartInterval) throws IOException {
+        IIOMetadata metadata = writer.getDefaultImageMetadata(
+                ImageTypeSpecifier.createFromRenderedImage(image), param);
+        String format = metadata.getNativeMetadataFormatName();
+        Node root = metadata.getAsTree(format);
+        if (lumaH != 0) {
+            IIOMetadataNode luma = firstNode(root, "componentSpec", "sof");
+            if (luma == null) {
+                throw new IllegalStateException("the default " + format + " metadata has no sof/componentSpec");
+            }
+            luma.setAttribute("HsamplingFactor", Integer.toString(lumaH));
+            luma.setAttribute("VsamplingFactor", Integer.toString(lumaV));
+        }
+        if (restartInterval != 0) {
+            IIOMetadataNode markers = firstNode(root, "markerSequence", root.getNodeName());
+            if (markers == null) {
+                throw new IllegalStateException("the default " + format + " metadata has no markerSequence");
+            }
+            IIOMetadataNode dri = new IIOMetadataNode("dri");
+            dri.setAttribute("interval", Integer.toString(restartInterval));
+            markers.insertBefore(dri, markers.getFirstChild());
+        }
+        metadata.setFromTree(format, root);
+        return metadata;
+    }
+
+    /** The first node called {@code name} whose parent is called {@code parent}. */
+    private static IIOMetadataNode firstNode(Node node, String name, String parent) {
+        if (name.equals(node.getNodeName()) && node.getParentNode() != null
+                && parent.equals(node.getParentNode().getNodeName())) {
+            return (IIOMetadataNode) node;
+        }
+        for (Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
+            IIOMetadataNode found = firstNode(child, name, parent);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
     }
 
     /**
@@ -564,14 +696,16 @@ public final class JpegTestSupport {
         }
     }
 
-    /** The corpus member {@code name}, or a failure naming the capture command. */
+    /** The corpus member {@code name}, or a failure saying how to restore it. */
     static byte[] requireResource(String name) {
         byte[] data = resourceBytes(name);
         if (data == null) {
             throw new AssertionError("corpus member " + RESOURCE_PREFIX + name + " is not on the"
-                    + " classpath. Capture it with \"mvn -pl modules/javafx.graphics test"
-                    + " -Dtest=JpegCorpusGenerator -Djfx.iio.jpeg.capture=true\" and commit the"
-                    + " result.");
+                    + " classpath. Restore modules/javafx.graphics/src/test/resources/test/com/sun/javafx/iio/"
+                    + RESOURCE_PREFIX + name + " from version control. A member the generator synthesises"
+                    + " can also be written again with \"mvn -pl modules/javafx.graphics test"
+                    + " -Dtest=JpegCorpusGenerator -Djfx.iio.jpeg.capture=true -Djfx.iio.jpeg.regenerate=true\","
+                    + " which fails unless every value of the golden files is reproduced.");
         }
         return data;
     }

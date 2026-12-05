@@ -276,8 +276,8 @@ final class WinGlassNative {
     }
 
     /**
-     * Bounds a borrowed C pointer to {@code byteSize} bytes - the {@code JPEGNative.bounded} pattern;
-     * {@code withTargetLayout} is not used for upcall parameters anywhere in this package.
+     * Bounds a borrowed C pointer to {@code byteSize} bytes by reinterpreting the zero-length segment an
+     * upcall receives; {@code withTargetLayout} is not used for upcall parameters anywhere in this package.
      */
     @SuppressWarnings("restricted")
     static MemorySegment bounded(MemorySegment pointer, long byteSize) {

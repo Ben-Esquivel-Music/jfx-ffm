@@ -38,7 +38,7 @@ import static org.junit.jupiter.api.Assumptions.abort;
  * not the same as a test that compared and passed, and must never be reported as one.
  * <p>
  * The {@code *Natives} gate classes ({@code test.com.sun.prism.d3d.D3DNatives},
- * {@code test.com.sun.javafx.iio.JpegNatives}, ...) decide <em>library</em> availability: skip only when this
+ * {@code test.com.sun.prism.mtl.MTLNatives}, ...) decide <em>library</em> availability: skip only when this
  * build has no natives at all, fail when a library is reachable and broken. This class lifts the same rule
  * one level up, to <em>comparison</em> availability. A golden captured from the JNI build is an oracle only
  * on the machine whose fonts, DirectWrite, adapter or window station it describes; a device test only

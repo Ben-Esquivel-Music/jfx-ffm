@@ -319,8 +319,9 @@ final class WinApplicationCalls {
      * <p>
      * The references are strong, exactly as the {@code JGlobalRef} the {@code Action} held was
      * ({@code GlassApplication.h:61-62}): a runnable submitted and then dropped by its submitter could
-     * not be collected before it ran, and must still not be. {@code JPEGNative}'s weak registry is the
-     * wrong model here for the same reason it was for {@link WinTimerCalls#TIMERS}.
+     * not be collected before it ran, and must still not be. A weak registry, which lets an entry go once
+     * nothing else references its target, is the wrong model here for the same reason it was for
+     * {@link WinTimerCalls#TIMERS}.
      * <p>
      * <b>There is no sweeper, and that is deliberate.</b> An entry is removed by whoever can prove the
      * callback will not arrive: {@link #onRunRunnable} when it runs one (one-shot),

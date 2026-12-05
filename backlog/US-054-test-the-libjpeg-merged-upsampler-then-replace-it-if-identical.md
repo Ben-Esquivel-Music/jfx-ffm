@@ -8,9 +8,15 @@
   equal the normal path's, compile the fast path out, so US-045 has less to port.
 - **Done when:** Part 1: the new images decode identically on Windows and WSL and a test proves each reaches the fast
   path. No native source changes in part 1.
-- **Order:** Part 1 can start now; US-045 waits for it.
+- **State:** Part 1 implemented 2026-12-05 and committed with US-045 (PR #82): 28 test images reach the fast path,
+  their results are pinned and the same on Windows and WSL Linux, and a test shows which decodes take it. Part 2 is
+  not taken: US-045 ported the fast path to Java and then deleted the whole C library.
+- **Left to do (owner):** nothing of its own; it is committed with US-045 and set to Done with it.
 
-**Status:** 📋 Ready (filed 2026-10-01 from the PR review of US-044, which found the path live and untested, and
+**Status:** 🔷 Part 1 implemented (2026-12-05, Windows and WSL Linux), committed with US-045 as `f4843fe3e0` on
+branch `US-045-US-054-java-jpeg-decoder` (PR #82, open); part 2 not taken. What is left is under "In short". The
+status before the implementation:
+📋 Ready (filed 2026-10-01 from the PR review of US-044, which found the path live and untested, and
 from an independent review of that correction; read: `jdmaster.c:20-532`, `jdinput.c:40-354`, `jdmerge.c`,
 `jdsample.c:60-341`, `jdcolor.c:186-230,716-760,795-808`, `jdmarker.c:325-392`,
 `iio_api.c:226-250,574-650,692-750,770-790` and the SOF and SOS headers of the 9 corpus members; two scratch probes
@@ -155,3 +161,18 @@ US-045 are updated with the outcome of part 2, or with the decision not to take 
 | 2 | A surgery member does not keep its MCU count, or for the SOF2 member its luma block count, and decodes with a warning | The generator derives the size from the source's block counts; the acceptance test fails any member, other than the cut and truncated ones, that emits a warning event |
 | 3 | Windows and Linux differ for these members (`INT32` is `long`, `jmorecfg.h:252`) | Capture on both; a difference is a finding for the maintainer, as in US-045 risk 3 |
 | 4 | Part 2 passes the gate but changes the out-of-memory threshold for huge images | Gate item 3: the maintainer accepts it knowingly; no golden can pin it |
+
+## Implementation (2026-12-05, Windows and WSL Linux)
+- **Part 1:** `JpegSmartScaleCorpus` builds 27 members by header surgery on JPEGs from the JDK writer (no fixture):
+  SOF1 2h2v and 2h1v at block sizes 9 to 16, odd and even sizes; BG_YCC 2h2v and 2h1v; SOF2 with a pseudo-SOS at
+  block sizes 11 and 16; four 1-pixel members; the cut SOF1 member; two truncated ones. The corpus review added a
+  28th, with an Adobe marker after the scan. Each is decoded at 1/1 and, if large enough, at 1/2, 1/4 and 1/8.
+- **Goldens:** 822 member keys appended for the 27 and 34 for the 28th, the 111 earlier ones unchanged, Windows and
+  WSL identical (none per width). `JpegMergedPathPredictionTest` predicts each decode's path from its headers and
+  asserts every shape is present; `JpegWarningOrderTest` asserts that only the cut and truncated members warn.
+- **Confirmed** once by a traced C build (GCC 15.2 in WSL, commit `696152852542`): 1,205 decodes, 168 merged, 0 that
+  differed from the prediction. Five mutants (frame size, block size, pixel hash, event, untruncated member) failed.
+- **Differs from the text above:** the cut member's first missing-EOI warning comes before a listener is attached.
+- **Part 2 not taken:** US-045 ported `jdmerge.c`, equal to the C on every member, and then deleted the C library.
+- **Acceptance criteria:** part 1 met; its native sources were unchanged, and US-045 deleted them later. Logs (not
+  durable): `C:\Users\bestq\AppData\Local\Temp\claude\s\376014196895\scratchpad\us045`.

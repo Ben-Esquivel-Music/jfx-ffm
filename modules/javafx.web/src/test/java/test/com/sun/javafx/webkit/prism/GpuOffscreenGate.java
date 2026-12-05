@@ -41,7 +41,7 @@ import java.util.List;
  */
 final class GpuOffscreenGate {
 
-    private static final List<String> GRAPHICS_LIBRARIES = List.of("javafx_iio", "glass", "prism_es2", "prism_mtl");
+    private static final List<String> GRAPHICS_LIBRARIES = List.of("glassgtk3", "glass", "prism_es2", "prism_mtl");
 
     private GpuOffscreenGate() {
     }

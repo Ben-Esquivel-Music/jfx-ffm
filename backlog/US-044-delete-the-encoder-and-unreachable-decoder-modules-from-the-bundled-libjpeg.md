@@ -25,7 +25,8 @@ path of the 9 corpus members and of 2 other JPEG test resources, and linked the 
 MSVC and the tests were not run. An independent review the same day led to a second round: the block-size rule, the
 fourth setting, the side effects of the `#undef`s and two acceptance criteria were corrected, and the
 merged-upsampler follow-up became US-054. · **Epic:** Less native code (goal 1) · **Blocked by:** none ·
-**Related:** US-054 (tests for the merged upsampler, which this story keeps)
+**Related:** US-054 (tests for the merged upsampler, which this story keeps; added 2026-12-05, after which US-045
+ported `jdmerge.c` to Java and deleted the whole C library)
 
 ## Story
 As a platform maintainer,
@@ -155,6 +156,8 @@ removes code that `mac.cmake:203-207` globs; `UPDATING.txt` and `backlog/README.
 ## Follow-up: US-054
 `jdmerge.c` is live, so removing it would replace one decode path by another. That is not a dead-code deletion, and
 no count above includes it. US-054 tests the merged path first and then decides whether to replace it.
+Outcome (2026-12-05, not committed): US-054 added the tests and did not replace the path, because US-045 ported
+`jdmerge.c` to Java with identical output and then deleted the whole C library.
 
 ## Risks
 | # | Risk | Mitigation |

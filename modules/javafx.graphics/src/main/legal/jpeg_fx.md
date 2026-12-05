@@ -1,4 +1,11 @@
-## Independent JPEG Group (IJG) JPEG version 10
+## Independent JPEG Group (IJG) JPEG version 10, ported to Java
+
+The JPEG decoder of the javafx.graphics module, package `com.sun.javafx.iio.jpeg.ijg`, is a
+translation to Java of the decoder of IJG libjpeg 10 (25-Jan-2026), as imported into OpenJFX.
+Not included are the compression modules, arithmetic decoding, the IFAST and FLOAT inverse DCTs,
+colour quantization, the backing-store memory manager and suspending data sources, and the
+`JPEGMEM` environment variable is not read. The source manager, the error manager and the
+reassembly of ICC profiles are those that OpenJFX placed around the C library.
 
 ### IJG License
 ```

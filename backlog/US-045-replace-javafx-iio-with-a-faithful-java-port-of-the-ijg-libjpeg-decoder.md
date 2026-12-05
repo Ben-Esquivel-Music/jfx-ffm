@@ -6,12 +6,19 @@
 - **Seen failing?** No. No defect is known. This removes native code (goal 1).
 - **Goal:** A Java decoder that gives exactly the same pixels, warnings, progress events and exceptions as the C, so
   `javafx_iio` is deleted everywhere. If Java turns out too slow, the fallback is the same port in Rust.
-- **Done when:** A larger set of test images, also damaged ones, decodes identically in C and Java on Windows and
-  WSL, the speed check passes, and the native library is gone. Changing the bundled library needs the owner's
-  sign-off.
-- **Order:** After US-044 and part 1 of US-054.
+- **Done when:** A larger set of test images, also damaged ones, decodes identically in C and Java on Windows and WSL,
+  the speed check passes, and the native library is gone. Changing the bundled library needs the owner's sign-off.
+- **State:** Committed with US-054 (PR #82); CI passed, macOS included. Java decodes JPEGs everywhere and the C library
+  is deleted, after C and Java matched on every test image. Speed is about 1.2 times the C (budget 1.5): no Rust. The
+  Java-heap criterion is missed for small images, as the owner accepted. The code review of 2026-12-05 found two loader
+  bugs older than the port, fixed but not committed. That day the owner confirmed forking IJG and accepted its licence.
+- **Left to do (owner):** commit the review fixes to PR #82 and let CI run; the JPEG system tests on Windows and
+  Linux; the upstream report, if wanted; Done after the merge.
 
-**Status:** 📋 Ready (drafted 2026-09-30 from a read-only survey; read `iio_api.h`, the `iio_api.c` entry points
+**Status:** 🔷 Implemented (2026-12-05, Windows and WSL Linux), committed as `f4843fe3e0` on branch
+`US-045-US-054-java-jpeg-decoder` (PR #82, open); the review fixes of 2026-12-05 are not committed. What is left is
+under "In short". The status before the implementation:
+📋 Ready (drafted 2026-09-30 from a read-only survey; read `iio_api.h`, the `iio_api.c` entry points
 and error path, libjpeg config/defaults, the test harness; NOT read: the source-manager and ICC bodies of
 `iio_api.c`, most libjpeg bodies; no benchmark exists; nothing built. 2026-10-01, after PR review: FFM memory is
 permitted for the off-heap buffers; read `JPEGImageLoader.java:244-357` and the `ImageStorage` callers of `dispose()`
@@ -238,3 +245,43 @@ Merged PRs (one per slice); verified on Windows and WSL; macOS unverified, but i
 | 6 | Owning a forked decoder: future IJG fixes need a manual re-port | Record the followed IJG version; review each IJG release's change log |
 | 7 | Upstream OpenJFX libjpeg updates conflict after slice 8 | Documented resolution in the PR: drop them, and review for security content |
 
+## Implementation (2026-12-05, Windows and WSL Linux)
+- **What changed:** `JPEGImageLoader` decodes with `com.sun.javafx.iio.jpeg.ijg`: 48 Java files, 17,054 lines, one class
+  per libjpeg module (largest 781 lines; the IDCT in nine `long` and nine `int` classes). Deleted: `JPEGNative.java`
+  (FFM binding), `native-iio/` (30 C files of 20,479 lines, `UPDATING.txt`), the three CMake files' `iio` targets, the
+  C-interface tests. The IJG `README` moved to the port; `jpeg_fx.md` says "ported to Java" and names what was left out.
+- **Corpus:** 120 members (9 before), 465 decodes, 823 mutants; C goldens, per `INT32` width for 3 members, 18 mutants.
+- **Against the C,** 0 differences on both systems in 465 corpus and 2,968 mutant decodes and 9,630 header reads.
+- **Reviews:** five parts with 1.15 million differential decodes, none differing; the fix round added 23 members.
+- **Code review of `f4843fe3e0` (2026-12-05):** two loader bugs predating the port. With assertions off, a JPEG of 2 or
+  5 to 10 components got a `null` image type (by the code a `NullPointerException` at first use; not run); now the
+  loader refuses it when created ("Unsupported JPEG component count: N"). A listener throwing in the metadata callback
+  locked the loader for ever; a `RuntimeException` or `Error` there now unlocks and disposes it and is rethrown as is.
+  51 Javadoc lines only echoing the member went. Owner: IJG licence accepted, fork confirmed. 11 mutants: 9 killed, the
+  outer `default` survives (unreachable by code trace), the `Error` half until a fix-round test; each `catch` half now
+  fails a test. No known path: a listener's sneaky checked exception or OOM in `Arena.ofConfined()` leaves it locked.
+- **Tests that stay** (13 classes, 71 tests): pixels and outcome of every member at every scale; warnings, progress;
+  mutants; stream calls, cuts, listeners; 21,000 blocks per kernel and width, tied once to GCC and MSVC; messages; a
+  decode's allocations; kernels and merged upsampler as predicted; refused component counts; throwing listeners.
+- **Speed** (budget warm 1.5, cold 3 times the C; i7-4790, Windows 10, WSL2, JDK 27, 4032x3024): at most 1.24, 1.21.
+- **Final gates** (`clean test` of jslc, base and graphics; WSL in a fresh clone): jslc 437, base 6,727, graphics
+  27,085 (Windows) and 26,829 (Linux), 0 failures; graphics +26 on both (37 added, 11 removed), skips unchanged.
+- **Decided:** no Rust (speed passed). `INT32` keeps the C's width per platform, so each system decodes as before (not
+  "`int` where `INT32` stays in range"). `jdmerge.c` ported (US-054 part 2 not taken). Hot loops rebuilt keeping every
+  output byte, warning, event, stream call. `JPEGMEM` not read. Added as only goldens check it now: the kernel golden,
+  the fix round's tests. Declined: a header-only-read golden, full-heap texts (same exception class), streams breaking
+  `InputStream`'s contract (could differ; not reproduced), 5 unreachable converters' tests. One change, no PR per slice.
+- **Differences from the C:** 26 KB of a decode is state the C kept natively, so small images miss the heap criterion.
+  Four Huffman scratch arrays (C: stack) are made once per decoder, not per call: the largest progressive member's warm
+  decode fell from 79,072 to 48,208 bytes (limit 24,744: C loader 15,144, output 9,600); 4032x3024 before the cut: 0.68
+  to 0.84 MB more (36.6 MB output). Coefficient arrays (the criterion's aim) are off-heap; one that cannot be allocated
+  gives "Insufficient memory (case 4)" at first use, after earlier warnings, reads and errors, never if unfilled. On a
+  full Java heap, ICC copy and setup say "Reading ICC profile" and "Initializing Reader", not "Java heap space".
+- **Acceptance criteria:** all met but the heap one (small images; accepted by the owner on 2026-12-05, after the cut);
+  goldens grew after slice 1 (appended, old values kept); 6 of 7 ICC messages have a member, the 7th is unreachable.
+- **Not verified:** the review fixes in CI (CI passed on `f4843fe3e0`, macOS included); `tests/system`, with this
+  command on one line: `mvn -pl tests/system -am test '-DFULL_TEST=true' '-Dsurefire.failIfNoSpecifiedTests=false'`
+  `'-Dtest=test/com/sun/javafx/iio/LoadCorruptJPEGTest*,test/com/sun/javafx/images/**'`; a real allocation failure
+  (only simulated); the traced C run that confirmed the predictions predates the 23 added members. Logs (not durable):
+  `C:\Users\bestq\AppData\Local\Temp\claude\s\376014196895\scratchpad\us045` and, for the code review,
+  `C:\Users\bestq\AppData\Local\Temp\claude\s\194167605328\scratchpad\us045-review`.

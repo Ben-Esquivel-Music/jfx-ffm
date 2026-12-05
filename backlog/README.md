@@ -68,8 +68,10 @@ The code of these is on `master`. What is left is for the owner. Each story's "I
 | [US-028](US-028-build-and-link-the-rust-slices-on-macos.md) | Build and link the Rust code on macOS | PR #70 | Confirm the side effects |
 | [US-029](US-029-port-the-glass-windows-winrt-preferences-to-rust.md) | Move the Windows system-settings code of Glass to Rust | PR #76 | `tests/system` preference tests; manual check; accept the side effects |
 | [US-044](US-044-delete-the-encoder-and-unreachable-decoder-modules-from-the-bundled-libjpeg.md) | Delete 22 files of the bundled JPEG library that can never run | not committed | Commit, PR and CI, whose macOS job is the first macOS build; `tests/system` `LoadCorruptJPEGTest` on Windows and Linux; upstream issue |
+| [US-045](US-045-replace-javafx-iio-with-a-faithful-java-port-of-the-ijg-libjpeg-decoder.md) | Replace the native JPEG decoder with an identical Java one | PR #82, open | Commit the review fixes to PR #82 and let CI run; `tests/system` JPEG tests on Windows and Linux; upstream report |
 | [US-052](US-052-fix-two-glass-windows-toolkit-teardown-gaps.md) | Windows: refuse calls once the toolkit thread has ended without a shutdown, and unregister the window classes | PR #78, open | Commit the review fix and get CI green; robot and `tests/system` runs on Windows; two upstream issues; rulings |
 | [US-053](US-053-fix-two-glass-windows-window-procedure-hazards.md) | Windows: remove a window's marker while its handle is still its own, and run only the actions Glass queued | not committed | Commit, PR and CI; robot and `tests/system` runs on Windows; two upstream issues |
+| [US-054](US-054-test-the-libjpeg-merged-upsampler-then-replace-it-if-identical.md) | Test images for a JPEG decode path that no test reaches | PR #82, open | Set to Done with US-045; part 2 not taken |
 | [US-062](US-062-fix-two-prism-sw-fixed-point-edge-cases.md) | Fix two rounding slips in the software renderer | not merged | Bring the branch up to date and open its PR. Its part 2 is also what upstream fixed as the security fix JDK-8386486 |
 
 US-063 (*blend a partly covered box edge under `SRC` by its coverage in the software compositor*) was filed on the
@@ -109,7 +111,6 @@ US-062 branch and reaches `master` with it.
 | ID | Story | Start |
 | --- | --- | --- |
 | [US-038](US-038-run-the-gtk-screencast-paths-in-wsl-against-a-mock-portal-and-a-stub-pipewire.md) | A fake portal and a fake PipeWire, so the Wayland screen-capture code can run in WSL | Now. US-042 and US-037 wait for it |
-| [US-054](US-054-test-the-libjpeg-merged-upsampler-then-replace-it-if-identical.md) | Test images for a JPEG decode path that no test reaches | Part 1 now. US-045 waits for it |
 | [US-132](US-132-make-the-glass-windows-preference-tests-catch-a-dropped-deferred-delivery-discard-or-sink-removal.md) | Seven breakages of the Windows settings code that no test notices | Before slice 3 of US-031 |
 | [US-130](US-130-make-the-directwrite-golden-independent-of-the-test-classes-that-run-before-it.md) | The DirectWrite font reference test depends on which tests ran before it | Now. Small |
 
@@ -117,7 +118,6 @@ US-062 branch and reaches `master` with it.
 
 | ID | Story | Start |
 | --- | --- | --- |
-| [US-045](US-045-replace-javafx-iio-with-a-faithful-java-port-of-the-ijg-libjpeg-decoder.md) | Replace the native JPEG decoder with an identical Java one | After US-044 and part 1 of US-054. Needs the owner's sign-off |
 | [US-047](US-047-drive-direct3d-9ex-from-java-and-delete-the-prism-d3d-cpp.md) | Call Direct3D from Java and delete the Direct3D C++ | After US-043 |
 | [US-048](US-048-call-opengl-from-java-and-delete-the-prism-es2-wrappers.md) | Call OpenGL from Java and delete the C wrappers on Windows and Linux | **Needs the owner's ruling first** |
 | [US-049](US-049-move-glass-windows-robot-capture-to-java-and-delete-the-pre-vista-file-dialogs.md) | Move the Windows `Robot` screen capture to Java; delete dead file-dialog code | Part 2 now. **Part 1 needs the owner's ruling**, before US-031 |
@@ -327,7 +327,7 @@ note. No downloaded or third-party media is committed.
 | prism_sw (Pisces) | 5,240 | JAVA, done | The plan of record in `prism_sw_api.h:54-62`; US-046 ported it and deleted the C (5,342 lines by then) | US-046 |
 | prism_mtl | 5,737 | BLOCKED | The survey was made before this project had a macOS host, and no Rust-port survey has covered the library since. A macOS host has built and tested `javafx.graphics` since 2026-10-24 (US-003), and US-001b moved the library from JNI to FFM (implemented 2026-11-05, uncommitted; 53 `mtl_*` exports, no `Java_`). US-001b's `jni-auditor` triage gave each function an OS-CALL / WRAPPER / PURE / PURE-HOT verdict | US-001b |
 | iio: libjpeg encoder and unreachable decoder modules | 15,433 | delete, implemented (US-044, 2026-12-03, not committed yet): the 22 files deleted | Never executed by `iio_api.c`: the encoder, the IFAST and float IDCTs, the colour quantizers and the transcoder. `jdmerge.c` is live (block sizes 9 to 16) and is in the next row | US-044 |
-| iio: used libjpeg decoder + `iio_api.c` | 19,339 + 1,140 | JAVA (conditional; Rust fallback) | Integer-only, `jdmerge.c` included, so a faithful port is as provable in Java as in Rust; memory safety on web images; the maintainer rules on forking IJG. The merged upsampler has no test yet (US-054) | US-044, US-054 → US-045 |
+| iio: used libjpeg decoder + `iio_api.c` | 19,339 + 1,140 | JAVA, implemented (US-045, 2026-12-05, committed as `f4843fe3e0`, PR #82 open): ported to Java and the C deleted; the speed check passed, so the Rust fallback was not needed | Integer-only, `jdmerge.c` included, so a faithful port is as provable in Java as in Rust; memory safety on web images; the owner confirmed forking IJG on 2026-12-05. US-054 added the merged upsampler's tests | US-044, US-054 → US-045 |
 | Fonts (macOS: CoreText, DFont) | 1,685 | JAVA, done | US-003 bound CoreFoundation, CoreGraphics and CoreText from Java and deleted the C (2026-10-24) | US-003 |
 | jfxmedia: frames, colour conversion, spectrum, equalizer, logger | 5,224 | RUST | Java cannot bind gstreamer-lite on Windows (ordinal-only exports); refcount-dense; `ColorConverter` is PURE-HOT | US-035 |
 | jfxmedia: GStreamer pipeline core | 9,544 | RUST | GStreamer callbacks on foreign threads; a hand-rolled teardown handshake; racy fields | US-040 → US-036 |
@@ -347,7 +347,8 @@ note. No downloaded or third-party media is committed.
    - the C/C++ fixes: US-040 (✅ done 2026-11-15, uncommitted), US-041, US-043, US-051, US-052 and US-053
      (🔷 implemented 2026-12-03, uncommitted) (US-039 landed in PR #37);
    - the deletions and Java routes: US-044, US-049 part 2, US-047 (after US-043);
-   - the tests for libjpeg's merged upsampler: US-054 part 1;
+   - the tests for libjpeg's merged upsampler: US-054 part 1 (🔷 implemented 2026-12-05, committed with US-045
+     as `f4843fe3e0`, PR #82);
    - the screencast test bed US-038, then US-042, whose regression tests run on it.
 2. **US-027**, the toolchain (🔶 merged 2026-11-17 as `f5e137e15e`, PR #66; rustup is installed on Windows, in WSL
    and on the macOS host).
@@ -360,9 +361,10 @@ note. No downloaded or third-party media is committed.
    - Screencast: US-037.
    - US-028 (🔷 implemented 2026-11-21, uncommitted) links the media slices on macOS, so their C is deleted there too
      (P2).
-4. **After the maintainer's rulings:** US-045 (forking IJG), US-048 (vs the ES2 audit), US-049 part 1 (vs the ABI
-   header's "stays native"), US-050 (AAC/MP3 parity).
-   US-054 part 2 follows slice 1 of US-045.
+4. **After the maintainer's rulings:** US-045 (forking IJG, confirmed by the owner on 2026-12-05; 🔷 implemented
+   2026-12-05 on the owner's order, committed as `f4843fe3e0`, PR #82), US-048 (vs the ES2 audit), US-049 part 1 (vs
+   the ABI header's "stays native"), US-050 (AAC/MP3 parity).
+   US-054 part 2 is not taken: US-045 ported the merged upsampler to Java and deleted the C library.
 
 ## Game toolkit
 

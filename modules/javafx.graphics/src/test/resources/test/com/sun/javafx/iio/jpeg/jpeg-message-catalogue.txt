@@ -1,0 +1,133 @@
+# The message table of jerror.h of the IJG's libjpeg 10 (jversion.h: 10, 25-Jan-2026), the copy in
+# modules/javafx.graphics/src/main/native-iio/libjpeg at commit 696152852542, with the two strings
+# of jversion.h it names filled in: one line per message in code order, "<name> <code> <text>".
+# Written from those two files by test.com.sun.javafx.iio.JErrorCatalogueTest with
+# -Djfx.iio.jpeg.capture=true; the catalogue of the Java decoder is compared with it.
+JMSG_NOMESSAGE 0 Bogus message code %d
+JERR_ARITH_NOTIMPL 1 Sorry, there are legal restrictions on arithmetic coding
+JERR_BAD_ALIGN_TYPE 2 ALIGN_TYPE is wrong, please fix
+JERR_BAD_ALLOC_CHUNK 3 MAX_ALLOC_CHUNK is wrong, please fix
+JERR_BAD_BUFFER_MODE 4 Bogus buffer control mode
+JERR_BAD_COMPONENT_ID 5 Invalid component ID %d in SOS
+JERR_BAD_CROP_SPEC 6 Invalid crop request
+JERR_BAD_DCT_COEF 7 DCT coefficient out of range
+JERR_BAD_DCTSIZE 8 DCT scaled block size %dx%d not supported
+JERR_BAD_DROP_SAMPLING 9 Component index %d: mismatching sampling ratio %d:%d, %d:%d, %c
+JERR_BAD_HUFF_TABLE 10 Bogus Huffman table definition
+JERR_BAD_IN_COLORSPACE 11 Bogus input colorspace
+JERR_BAD_J_COLORSPACE 12 Bogus JPEG colorspace
+JERR_BAD_LENGTH 13 Bogus marker length
+JERR_BAD_LIB_VERSION 14 Wrong JPEG library version: library is %d, caller expects %d
+JERR_BAD_MCU_SIZE 15 Sampling factors too large for interleaved scan
+JERR_BAD_POOL_ID 16 Invalid memory pool code %d
+JERR_BAD_PRECISION 17 Unsupported JPEG data precision %d
+JERR_BAD_PROGRESSION 18 Invalid progressive parameters Ss=%d Se=%d Ah=%d Al=%d
+JERR_BAD_PROG_SCRIPT 19 Invalid progressive parameters at scan script entry %d
+JERR_BAD_SAMPLING 20 Bogus sampling factors
+JERR_BAD_SCAN_SCRIPT 21 Invalid scan script at entry %d
+JERR_BAD_STATE 22 Improper call to JPEG library in state %d
+JERR_BAD_STRUCT_SIZE 23 JPEG parameter struct mismatch: library thinks size is %u, caller expects %u
+JERR_BAD_VIRTUAL_ACCESS 24 Bogus virtual array access
+JERR_BUFFER_SIZE 25 Buffer passed to JPEG library is too small
+JERR_CANT_SUSPEND 26 Suspension not allowed here
+JERR_CCIR601_NOTIMPL 27 CCIR601 sampling not implemented yet
+JERR_COMPONENT_COUNT 28 Too many color components: %d, max %d
+JERR_CONVERSION_NOTIMPL 29 Unsupported color conversion request
+JERR_DAC_INDEX 30 Bogus DAC index %d
+JERR_DAC_VALUE 31 Bogus DAC value 0x%x
+JERR_DHT_INDEX 32 Bogus DHT index %d
+JERR_DQT_INDEX 33 Bogus DQT index %d
+JERR_EMPTY_IMAGE 34 Empty JPEG image (DNL not supported)
+JERR_EMS_READ 35 Read from EMS failed
+JERR_EMS_WRITE 36 Write to EMS failed
+JERR_EOI_EXPECTED 37 Didn't expect more than one scan
+JERR_FILE_READ 38 Input file read error
+JERR_FILE_WRITE 39 Output file write error --- out of disk space?
+JERR_FRACT_SAMPLE_NOTIMPL 40 Fractional sampling not implemented yet
+JERR_HUFF_CLEN_OUTOFBOUNDS 41 Huffman code size table out of bounds
+JERR_HUFF_MISSING_CODE 42 Missing Huffman code table entry
+JERR_IMAGE_TOO_BIG 43 Maximum supported image dimension is %u pixels
+JERR_INPUT_EMPTY 44 Empty input file
+JERR_INPUT_EOF 45 Premature end of input file
+JERR_MISMATCHED_QUANT_TABLE 46 Cannot transcode due to multiple use of quantization table %d
+JERR_MISSING_DATA 47 Scan script does not transmit all data
+JERR_MODE_CHANGE 48 Invalid color quantization mode change
+JERR_NOTIMPL 49 Not implemented yet
+JERR_NOT_COMPILED 50 Requested feature was omitted at compile time
+JERR_NO_ARITH_TABLE 51 Arithmetic table 0x%02x was not defined
+JERR_NO_BACKING_STORE 52 Backing store not supported
+JERR_NO_HUFF_TABLE 53 Huffman table 0x%02x was not defined
+JERR_NO_IMAGE 54 JPEG datastream contains no image
+JERR_NO_QUANT_TABLE 55 Quantization table 0x%02x was not defined
+JERR_NO_SOI 56 Not a JPEG file: starts with 0x%02x 0x%02x
+JERR_OUT_OF_MEMORY 57 Insufficient memory (case %d)
+JERR_QUANT_COMPONENTS 58 Cannot quantize more than %d color components
+JERR_QUANT_FEW_COLORS 59 Cannot quantize to fewer than %d colors
+JERR_QUANT_MANY_COLORS 60 Cannot quantize to more than %d colors
+JERR_SOF_BEFORE 61 Invalid JPEG file structure: %s before SOF
+JERR_SOF_DUPLICATE 62 Invalid JPEG file structure: two SOF markers
+JERR_SOF_NO_SOS 63 Invalid JPEG file structure: missing SOS marker
+JERR_SOF_UNSUPPORTED 64 Unsupported JPEG process: SOF type 0x%02x
+JERR_SOI_DUPLICATE 65 Invalid JPEG file structure: two SOI markers
+JERR_TFILE_CREATE 66 Failed to create temporary file %s
+JERR_TFILE_READ 67 Read failed on temporary file
+JERR_TFILE_SEEK 68 Seek failed on temporary file
+JERR_TFILE_WRITE 69 Write failed on temporary file --- out of disk space?
+JERR_TOO_LITTLE_DATA 70 Application transferred too few scanlines
+JERR_UNKNOWN_MARKER 71 Unsupported marker type 0x%02x
+JERR_VIRTUAL_BUG 72 Virtual array controller messed up
+JERR_WIDTH_OVERFLOW 73 Image too wide for this implementation
+JERR_XMS_READ 74 Read from XMS failed
+JERR_XMS_WRITE 75 Write to XMS failed
+JMSG_COPYRIGHT 76 Copyright (C) 2026, Thomas G. Lane, Guido Vollbeding
+JMSG_VERSION 77 10  25-Jan-2026
+JTRC_16BIT_TABLES 78 Caution: quantization tables are too coarse for baseline JPEG
+JTRC_ADOBE 79 Adobe APP14 marker: version %d, flags 0x%04x 0x%04x, transform %d
+JTRC_APP0 80 Unknown APP0 marker (not JFIF), length %u
+JTRC_APP14 81 Unknown APP14 marker (not Adobe), length %u
+JTRC_DAC 82 Define Arithmetic Conditioning 0x%02x: 0x%02x
+JTRC_DHT 83 Define Huffman Table 0x%02x
+JTRC_DQT 84 Define Quantization Table %d  precision %d
+JTRC_DRI 85 Define Restart Interval %u
+JTRC_EMS_CLOSE 86 Freed EMS handle %u
+JTRC_EMS_OPEN 87 Obtained EMS handle %u
+JTRC_EOI 88 End Of Image
+JTRC_HUFFBITS 89         %3d %3d %3d %3d %3d %3d %3d %3d
+JTRC_JFIF 90 JFIF APP0 marker: version %d.%02d, density %dx%d  %d
+JTRC_JFIF_BADTHUMBNAILSIZE 91 Warning: thumbnail image size does not match data length %u
+JTRC_JFIF_EXTENSION 92 JFIF extension marker: type 0x%02x, length %u
+JTRC_JFIF_THUMBNAIL 93     with %d x %d thumbnail image
+JTRC_MISC_MARKER 94 Miscellaneous marker 0x%02x, length %u
+JTRC_PARMLESS_MARKER 95 Unexpected marker 0x%02x
+JTRC_QUANTVALS 96         %4u %4u %4u %4u %4u %4u %4u %4u
+JTRC_QUANT_3_NCOLORS 97 Quantizing to %d = %d*%d*%d colors
+JTRC_QUANT_NCOLORS 98 Quantizing to %d colors
+JTRC_QUANT_SELECTED 99 Selected %d colors for quantization
+JTRC_RECOVERY_ACTION 100 At marker 0x%02x, recovery action %d
+JTRC_RST 101 RST%d
+JTRC_SMOOTH_NOTIMPL 102 Smoothing not supported with nonstandard sampling ratios
+JTRC_SOF 103 Start Of Frame 0x%02x: width=%u, height=%u, components=%d
+JTRC_SOF_COMPONENT 104     Component %d: %dhx%dv q=%d
+JTRC_SOI 105 Start Of Image
+JTRC_SOS 106 Start Of Scan: %d components
+JTRC_SOS_COMPONENT 107     Component %d: dc=%d ac=%d
+JTRC_SOS_PARAMS 108   Ss=%d, Se=%d, Ah=%d, Al=%d
+JTRC_TFILE_CLOSE 109 Closed temporary file %s
+JTRC_TFILE_OPEN 110 Opened temporary file %s
+JTRC_THUMB_JPEG 111 JFIF extension marker: JPEG-compressed thumbnail image, length %u
+JTRC_THUMB_PALETTE 112 JFIF extension marker: palette thumbnail image, length %u
+JTRC_THUMB_RGB 113 JFIF extension marker: RGB thumbnail image, length %u
+JTRC_UNKNOWN_IDS 114 Unrecognized component IDs %d %d %d, assuming YCbCr
+JTRC_XMS_CLOSE 115 Freed XMS handle %u
+JTRC_XMS_OPEN 116 Obtained XMS handle %u
+JWRN_ADOBE_XFORM 117 Unknown Adobe color transform code %d
+JWRN_ARITH_BAD_CODE 118 Corrupt JPEG data: bad arithmetic code
+JWRN_BOGUS_PROGRESSION 119 Inconsistent progression sequence for component %d coefficient %d
+JWRN_EXTRANEOUS_DATA 120 Corrupt JPEG data: %u extraneous bytes before marker 0x%02x
+JWRN_HIT_MARKER 121 Corrupt JPEG data: premature end of data segment
+JWRN_HUFF_BAD_CODE 122 Corrupt JPEG data: bad Huffman code
+JWRN_JFIF_MAJOR 123 Warning: unknown JFIF revision number %d.%02d
+JWRN_JPEG_EOF 124 Premature end of JPEG file
+JWRN_MUST_RESYNC 125 Corrupt JPEG data: found marker 0x%02x instead of RST%d
+JWRN_NOT_SEQUENTIAL 126 Invalid SOS parameters for sequential JPEG
+JWRN_TOO_MUCH_DATA 127 Application transferred too many scanlines
