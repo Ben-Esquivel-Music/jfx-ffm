@@ -27,10 +27,14 @@ package test.com.sun.javafx.iio;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * The golden file: the record of what the JNI JPEG decoder did, captured before any of it was
@@ -42,9 +46,10 @@ import java.util.TreeSet;
  * like a change. This format is one {@code key=value} per line, {@code #} comments, values escaped
  * for backslash, newline, carriage return and the {@code ;} that separates list elements.
  * <p>
- * A golden is evidence, not a fixture. Nothing in this class updates one: the generator refuses to
- * overwrite an existing file unless it is told to, and no test writes at all. If the Java rewrite
- * disagrees with a golden, the disagreement is the finding.
+ * A golden is evidence, not a fixture. A capture only extends one ({@link #extend}): it has to
+ * reproduce every value the file holds and adds values only for cases the file does not have yet, and
+ * no test writes unless a capture is asked for. If the Java decoder disagrees with a golden, the
+ * disagreement is the finding.
  */
 final class JpegGoldens {
 
@@ -54,33 +59,171 @@ final class JpegGoldens {
     /** Separates the elements of a recorded callback sequence. */
     private static final char SEPARATOR = ';';
 
-    private final Map<String, String> values;
+    /**
+     * The width of {@code INT32}, which the C build declared {@code long} ({@code jmorecfg.h:252}): 32 bits on
+     * Windows (LLP64), 64 bits on Linux and macOS (LP64). The IDCT computes in {@code INT32}, so input that
+     * drives it out of 32-bit range decodes differently on the two, and its golden is kept once per width.
+     */
+    static final int INT32_WIDTH = System.getProperty("os.name", "").startsWith("Windows") ? 32 : 64;
 
-    private JpegGoldens(Map<String, String> values) {
-        this.values = values;
+    /** The widths a golden can be kept for, in the order the file lists them. */
+    static final List<Integer> WIDTHS = List.of(32, 64);
+
+    private static final Pattern PER_WIDTH_KEY = Pattern.compile("(.+)\\[w(32|64)]");
+
+    /** The keys that say where the values were captured; no capture changes them. */
+    private static final String CAPTURE_PREFIX = "capture.";
+
+    private final Map<String, String> values;
+    private final Map<String, String> raw;
+    private final Set<String> perWidthKeys;
+
+    private JpegGoldens(Map<String, String> raw) {
+        this.raw = raw;
+        this.values = new LinkedHashMap<>();
+        this.perWidthKeys = new TreeSet<>();
+        for (Map.Entry<String, String> entry : raw.entrySet()) {
+            Matcher perWidth = PER_WIDTH_KEY.matcher(entry.getKey());
+            if (!perWidth.matches()) {
+                values.put(entry.getKey(), entry.getValue());
+                continue;
+            }
+            String key = perWidth.group(1);
+            if (raw.containsKey(key)) {
+                throw new IllegalArgumentException("the golden file has " + key + " both once and per width");
+            }
+            perWidthKeys.add(key);
+            if (Integer.parseInt(perWidth.group(2)) == INT32_WIDTH) {
+                values.put(key, entry.getValue());
+            }
+        }
+    }
+
+    /** {@code key} as it is written for the values of one {@code INT32} width. */
+    static String widthKey(String key, int width) {
+        return key + "[w" + width + "]";
     }
 
     /**
      * Reads the golden file from the classpath.
      *
-     * @throws AssertionError if it is absent; the message carries the capture command, because an
-     *         absent golden is a capture that has not been run, never a reason to skip
+     * @throws AssertionError if it is absent; the message says to restore the file, because no capture
+     *         can write a golden anew, and an absent golden is never a reason to skip
      */
     static JpegGoldens load() {
-        byte[] raw = JpegTestSupport.resourceBytes(JpegTestSupport.GOLDEN_FILE);
+        return load(JpegTestSupport.GOLDEN_FILE);
+    }
+
+    /** Reads the golden file {@code file} of the corpus directory from the classpath. */
+    static JpegGoldens load(String file) {
+        byte[] raw = JpegTestSupport.resourceBytes(file);
         if (raw == null) {
             throw new AssertionError("no JPEG golden file on the classpath ("
-                    + JpegTestSupport.RESOURCE_PREFIX + JpegTestSupport.GOLDEN_FILE + ")."
-                    + " These tests compare the decoder against values captured from the JNI build;"
-                    + " with no capture there is nothing to compare and passing would mean nothing."
-                    + " Capture with \"mvn -pl modules/javafx.graphics test -Dtest=JpegCorpusGenerator"
-                    + " -Djfx.iio.jpeg.capture=true\" and commit the corpus and the golden file.");
+                    + JpegTestSupport.RESOURCE_PREFIX + file + ")."
+                    + " These tests compare the decoder against values the C decoder of commit "
+                    + JpegCorpusGenerator.C_COMMIT + " produced, and with no golden passing would mean nothing."
+                    + " A capture only extends a golden file and never writes one anew: restore"
+                    + " modules/javafx.graphics/src/test/resources/test/com/sun/javafx/iio/jpeg/" + file
+                    + " from version control.");
         }
         return new JpegGoldens(parse(new String(raw, StandardCharsets.UTF_8)));
     }
 
     static JpegGoldens of(Map<String, String> values) {
         return new JpegGoldens(new LinkedHashMap<>(values));
+    }
+
+    /**
+     * The keys whose value is kept once per {@code INT32} width. {@link #get} and {@link #require} answer
+     * them with the value of this platform's width.
+     */
+    Set<String> perWidthKeys() {
+        return Set.copyOf(perWidthKeys);
+    }
+
+    /** The value of {@code key} as the file holds it, per-width keys included; {@code null} if absent. */
+    String raw(String key) {
+        return raw.get(key);
+    }
+
+    /** Every key as the file holds it, in file order. */
+    List<String> rawKeys() {
+        return List.copyOf(raw.keySet());
+    }
+
+    /**
+     * This golden file extended by a capture from the Java decoder, which can add values but never change one: the
+     * file's values were captured from the C decoder, and nothing else can stand in for them now.
+     * <p>
+     * Every captured value whose key the file holds must equal the file's, and every key of the file must be
+     * captured again, except the {@code capture.*} keys, the values of the other {@code INT32} width and the keys
+     * in {@code notProducedHere}; all of those stay as they are. A key in {@code summaryKeys} describes the
+     * corpus as a whole and takes the captured value, which may differ from the file's only when the capture adds
+     * values. The added values follow the file's, by group, each group after
+     * {@code capture.java<width>.<group>}, which names the Java decoder that captured them.
+     *
+     * @param captured this capture's values by group (a corpus member, say), in order; a value kept per width
+     *        under this platform's {@link #widthKey}
+     * @throws AssertionError naming every value of the file that the capture does not reproduce
+     */
+    Map<String, String> extend(Map<String, Map<String, String>> captured, Set<String> summaryKeys,
+            Set<String> notProducedHere) {
+        Set<String> produced = new HashSet<>();
+        Map<String, Map<String, String>> added = new LinkedHashMap<>();
+        Map<String, String> summaries = new LinkedHashMap<>();
+        List<String> notReproduced = new ArrayList<>();
+        for (Map.Entry<String, Map<String, String>> group : captured.entrySet()) {
+            for (Map.Entry<String, String> entry : group.getValue().entrySet()) {
+                String key = entry.getKey();
+                String stored = raw.get(key);
+                produced.add(key);
+                if (summaryKeys.contains(key)) {
+                    summaries.put(key, entry.getValue());
+                } else if (stored == null) {
+                    added.computeIfAbsent(group.getKey(), name -> new LinkedHashMap<>()).put(key, entry.getValue());
+                } else if (!stored.equals(entry.getValue())) {
+                    notReproduced.add(key + ": golden " + stored + ", now " + entry.getValue());
+                }
+            }
+        }
+        for (Map.Entry<String, String> entry : raw.entrySet()) {
+            String key = entry.getKey();
+            if (!produced.contains(key) && !key.startsWith(CAPTURE_PREFIX) && !otherWidth(key)
+                    && !notProducedHere.contains(key)) {
+                notReproduced.add(key + ": golden " + entry.getValue() + ", no longer produced");
+            }
+        }
+        for (Map.Entry<String, String> summary : summaries.entrySet()) {
+            String stored = raw.get(summary.getKey());
+            if (stored == null || (added.isEmpty() && !stored.equals(summary.getValue()))) {
+                notReproduced.add(summary.getKey() + ": golden " + stored + ", now " + summary.getValue());
+            }
+        }
+        if (!notReproduced.isEmpty()) {
+            throw new AssertionError(notReproduced.size() + " values of the golden file, captured from the C"
+                    + " decoder, are not reproduced; a capture can add values but never change one:\n  "
+                    + String.join("\n  ", notReproduced));
+        }
+        Map<String, String> extended = new LinkedHashMap<>(raw);
+        extended.putAll(summaries);
+        for (Map.Entry<String, Map<String, String>> group : added.entrySet()) {
+            extended.put(CAPTURE_PREFIX + "java" + INT32_WIDTH + "." + group.getKey(), javaProvenance());
+            extended.putAll(group.getValue());
+        }
+        return extended;
+    }
+
+    /** What a capture from the Java decoder records about itself. */
+    static String javaProvenance() {
+        return "the Java decoder of com.sun.javafx.iio.jpeg.ijg, " + System.getProperty("java.vm.name") + " "
+                + System.getProperty("java.version") + " on " + System.getProperty("os.name") + " "
+                + System.getProperty("os.arch");
+    }
+
+    /** Whether {@code key} holds a value of the other platform's {@code INT32} width. */
+    private static boolean otherWidth(String key) {
+        Matcher perWidth = PER_WIDTH_KEY.matcher(key);
+        return perWidth.matches() && Integer.parseInt(perWidth.group(2)) != INT32_WIDTH;
     }
 
     /**

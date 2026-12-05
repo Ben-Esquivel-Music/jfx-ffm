@@ -63,8 +63,7 @@ public final class WinGlassNatives {
      * {@code glass} is a broken build, not a tree without natives.
      */
     private static final List<String> SIBLING_FILES = List.of(
-            System.mapLibraryName("prism_d3d"),
-            System.mapLibraryName("javafx_iio"));
+            System.mapLibraryName("prism_d3d"));
 
     private static boolean decided;
     private static String skipReason;

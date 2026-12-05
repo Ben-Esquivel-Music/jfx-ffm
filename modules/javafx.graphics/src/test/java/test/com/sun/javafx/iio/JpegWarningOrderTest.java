@@ -31,15 +31,21 @@ import com.sun.javafx.iio.ImageMetadata;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import test.com.sun.javafx.iio.JpegTestSupport.RecordingListener;
+import test.com.sun.javafx.iio.JpegTestSupport.Variant;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -47,10 +53,10 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Pins the order and content of the {@code ImageLoadListener} callbacks - metadata, warnings and
- * progress - that the JNI decoder delivers.
+ * progress - that the decoder delivers, as the JNI decoder delivered them.
  * <p>
- * Warnings reach Java from two unrelated places in {@code jpegloader.c}, and only one of them is
- * libjpeg's: {@code sun_jpeg_output_message} formats a real libjpeg message and passes it as a
+ * Warnings reach the listener from two unrelated places in the decoder, and only one of them is
+ * libjpeg's: {@code IioDecoder.outputMessage} formats a real libjpeg message and passes it as a
  * string, while the source manager calls {@code emitWarning} directly when a read or a skip comes
  * back empty. A rewrite that keeps one route and loses the other still decodes every image in the
  * corpus correctly and still fails here, which is the point.
@@ -67,7 +73,6 @@ public class JpegWarningOrderTest {
 
     @BeforeAll
     static void loadCorpusAndGoldens() {
-        JpegNatives.require();
         goldens = JpegGoldens.load();
         corpus = JpegTestSupport.assembleCorpus(JpegGoldens.splitList(goldens.require("images")),
                 JpegTestSupport::requireResource);
@@ -75,17 +80,20 @@ public class JpegWarningOrderTest {
 
     /**
      * The golden assertion: for every corpus member, the exact callback sequence the JNI build
-     * delivered, in order, including the truncated file whose decode is the interesting one.
+     * delivered, in order, including the truncated file whose decode is the interesting one, and for
+     * the merged-path members the sequence of every scaled decode as well.
      */
     @Test
     void everyCorpusMemberReportsTheCallbackSequenceTheJniBuildDid() {
         List<String> mismatches = new ArrayList<>();
         for (Map.Entry<String, byte[]> member : corpus.entrySet()) {
-            String key = "events." + member.getKey();
-            List<String> expected = JpegGoldens.splitList(goldens.require(key));
-            List<String> actual = record(member.getValue()).events();
-            if (!expected.equals(actual)) {
-                mismatches.add(key + ":\n      golden " + expected + "\n      now    " + actual);
+            for (Variant variant : JpegTestSupport.eventVariantsFor(member.getKey())) {
+                String key = JpegTestSupport.eventsKey(member.getKey(), variant);
+                List<String> expected = JpegGoldens.splitList(goldens.require(key));
+                List<String> actual = record(member.getValue(), variant).events();
+                if (!expected.equals(actual)) {
+                    mismatches.add(key + ":\n      golden " + expected + "\n      now    " + actual);
+                }
             }
         }
         if (!mismatches.isEmpty()) {
@@ -95,26 +103,129 @@ public class JpegWarningOrderTest {
     }
 
     /**
+     * Only a member that is cut short or corrupt on purpose may warn. A member whose header surgery left
+     * a size that does not match its entropy data decodes with "Corrupt JPEG data: N extraneous bytes
+     * before marker" or a missing-EOI warning; this fails it here instead of letting the capture pin the
+     * damage as a golden. Every variant is checked, because the scaled decodes run other code.
+     * <p>
+     * Warnings libjpeg raises while the loader reads the header reach no listener (see the class
+     * comment), so they cannot be checked here.
+     */
+    @Test
+    void noMemberWarnsExceptTheCutAndTruncatedOnes() {
+        List<String> warned = new ArrayList<>();
+        int checked = 0;
+        for (Map.Entry<String, byte[]> member : corpus.entrySet()) {
+            if (JpegTestSupport.mayWarn(member.getKey())) {
+                continue;
+            }
+            for (Variant variant : JpegTestSupport.variantsFor(member.getKey())) {
+                List<String> warnings = record(member.getValue(), variant).warnings();
+                checked++;
+                if (!warnings.isEmpty()) {
+                    warned.add(member.getKey() + " at " + variant.name() + ": " + warnings);
+                }
+            }
+        }
+        assertTrue(checked > 0, "no corpus member was checked for warnings");
+        if (!warned.isEmpty()) {
+            fail("corpus members that are not cut short warned, so their headers do not describe their"
+                    + " entropy data:\n  " + String.join("\n  ", warned));
+        }
+    }
+
+    /**
+     * The negative control of {@link #noMemberWarnsExceptTheCutAndTruncatedOnes}: the members that are
+     * cut short or corrupt warn, with exactly these warnings at natural size.
+     * <ul>
+     * <li>Cut inside the entropy data, sequential or progressive: the source manager finds no more data
+     *     and sends the missing-EOI warning ({@code null}, see
+     *     {@link #truncatedStreamDeliversTheNullWarningTheCBuildSends}), then the Huffman decoder meets
+     *     the EOI it supplied and warns of the premature end.</li>
+     * <li>Cut right after {@code Ss}: {@code jdhuff.c:1429} rejects the {@code Se}, {@code Ah} and
+     *     {@code Al} the decoder read from the supplied EOI when the decompression starts. The
+     *     missing-EOI warning of that first read arrives while the header is read, before any listener
+     *     is attached, and is dropped; the one recorded here comes from the entropy decoder's read.</li>
+     * <li>All-one bits in the entropy data, a renumbered RSTn marker and bytes before the EOI: one
+     *     warning each, from the Huffman decoder, the restart check and the marker reader. libjpeg passes
+     *     on only the first warning of a decode, so the later ones a resynchronisation raises are not
+     *     delivered.</li>
+     * <li>An RSTn marker replaced by another code, an FF 00 among the bytes before the EOI, an AC refinement
+     *     scan repeated and one with a Huffman value of the wrong size: again the first warning only, from
+     *     the restart check, the marker reader and the progressive Huffman decoder.</li>
+     * </ul>
+     */
+    @Test
+    void theCutAndTruncatedMembersWarnExactlyAsExpected() {
+        List<String> premature = Arrays.asList(null, "Corrupt JPEG data: premature end of data segment");
+        Map<String, List<String>> expected = new LinkedHashMap<>();
+        expected.put(JpegTestSupport.TRUNCATED, premature);
+        for (JpegSmartScaleCorpus.Member member : JpegSmartScaleCorpus.MEMBERS) {
+            switch (member.shape()) {
+                case CUT_SOF1 -> expected.put(member.name(),
+                        Arrays.asList("Invalid SOS parameters for sequential JPEG", null));
+                case TRUNCATED_2H2V, TRUNCATED_2H1V -> expected.put(member.name(), premature);
+                default -> {
+                }
+            }
+        }
+        expected.put("truncated-progressive-48x32.jpg", premature);
+        expected.put("corrupt-huffman-64x48.jpg", List.of("Corrupt JPEG data: bad Huffman code"));
+        expected.put("corrupt-rst-ycc-2h2v-dri2-50x34.jpg",
+                List.of("Corrupt JPEG data: found marker 0xd5 instead of RST1"));
+        expected.put("corrupt-extraneous-64x48.jpg",
+                List.of("Corrupt JPEG data: 3 extraneous bytes before marker 0xd9"));
+        expected.put("restart-next-ycc-2h2v-dri2-50x34.jpg",
+                List.of("Corrupt JPEG data: found marker 0xd2 instead of RST1"));
+        expected.put("restart-prior-ycc-2h2v-dri2-50x34.jpg",
+                List.of("Corrupt JPEG data: found marker 0xd0 instead of RST1"));
+        expected.put("restart-eoi-ycc-2h2v-dri2-50x34.jpg",
+                List.of("Corrupt JPEG data: found marker 0xd9 instead of RST1"));
+        expected.put("restart-code80-ycc-2h2v-dri2-50x34.jpg",
+                List.of("Corrupt JPEG data: found marker 0x80 instead of RST1"));
+        expected.put("corrupt-extraneous-ff00-64x48.jpg",
+                List.of("Corrupt JPEG data: 5 extraneous bytes before marker 0xd9"));
+        expected.put("progressive-refine-repeated-48x32.jpg",
+                List.of("Inconsistent progression sequence for component 0 coefficient 1"));
+        expected.put("progressive-refine-bad-code-48x32.jpg", List.of("Corrupt JPEG data: bad Huffman code"));
+        Set<String> mayWarn = new TreeSet<>();
+        for (String name : corpus.keySet()) {
+            if (JpegTestSupport.mayWarn(name)) {
+                mayWarn.add(name);
+            }
+        }
+        assertEquals(new TreeSet<>(expected.keySet()), mayWarn,
+                "the members allowed to warn are not those whose warnings are expected here");
+        for (Map.Entry<String, List<String>> member : expected.entrySet()) {
+            byte[] jpeg = corpus.get(member.getKey());
+            assertNotNull(jpeg, () -> member.getKey() + " is not in the corpus");
+            assertEquals(member.getValue(), record(jpeg, JpegTestSupport.FULL).warnings(),
+                    () -> member.getKey() + " must warn exactly so");
+        }
+    }
+
+    /**
      * A truncated JPEG - cut inside its entropy-coded data, before EOI - delivers at least one
      * warning whose message is {@code null}.
      * <p>
      * <b>This is a known bug, and it is pinned here on purpose rather than fixed.</b> When a read
-     * comes back empty, {@code imageio_fill_input_buffer} reports the missing EOI with
+     * came back empty, the JNI decoder's {@code imageio_fill_input_buffer} reported the missing EOI with
      * <pre>
      *     (*env)-&gt;CallVoidMethod(env, reader, JPEGImageLoader_emitWarningID, READ_NO_EOI);
      * </pre>
-     * where {@code READ_NO_EOI} is {@code #define READ_NO_EOI 0} - an {@code int} pushed into a
+     * where {@code READ_NO_EOI} was {@code #define READ_NO_EOI 0} - an {@code int} pushed into a
      * varargs slot that {@code emitWarning(String)} reads as a reference. On x86-64 that argument
-     * register is zero, so the listener is handed a null {@code String}; {@code imageio_skip_input_data}
-     * does the same thing on an empty skip. Every JavaFX application that has ever listened for JPEG
-     * warnings has received these nulls.
+     * register is zero, so the listener was handed a null {@code String}; {@code imageio_skip_input_data}
+     * did the same thing on an empty skip. Every JavaFX application that has ever listened for JPEG
+     * warnings has received these nulls, and the source manager of the Java decoder
+     * ({@code IioDecoder.fillInputBuffer} and {@code skipInputData}) sends the same null.
      * <p>
-     * The migration's job is to prove the new implementation behaves identically, so it has to
-     * reproduce this, null and all. Fixing it here would mean the parity tests could no longer tell
-     * "the rewrite is faithful" apart from "the rewrite is faithful and also changed this". The fix -
-     * passing a real message such as the JDK's "Premature end of JPEG file" - is a one-line change to
-     * {@code jpegloader.c} (or to whatever replaces it) and belongs in its own commit, with this
-     * assertion updated in the same commit and the behaviour change called out in its message.
+     * The goldens prove the decoder behaves as the JNI decoder did, so it has to reproduce this, null
+     * and all. Fixing it here would mean the parity tests could no longer tell "the decoder is
+     * faithful" apart from "the decoder is faithful and also changed this". The fix - passing a real
+     * message such as the JDK's "Premature end of JPEG file" - is a one-line change to
+     * {@code IioDecoder.warnNoEoi} and belongs in its own commit, with this assertion updated in the
+     * same commit and the behaviour change called out in its message.
      */
     @Test
     void truncatedStreamDeliversTheNullWarningTheCBuildSends() {
@@ -131,7 +242,7 @@ public class JpegWarningOrderTest {
         assertFalse(warnings.isEmpty(),
                 "a JPEG cut short before EOI must produce at least one warning; got none");
         assertTrue(warnings.contains(null), () -> "expected the null warning that"
-                + " imageio_fill_input_buffer sends when a read comes back empty - see this test's"
+                + " the source manager sends when a read comes back empty - see this test's"
                 + " documentation for why the null is pinned rather than fixed - but the warnings"
                 + " were " + warnings);
 
@@ -145,10 +256,10 @@ public class JpegWarningOrderTest {
     /**
      * The two warning routes differ in what a throwing listener can do, and the difference is the
      * JNI glue's, preserved on purpose. The missing-EOI warning - the {@code null} one - was raised by
-     * the source manager with a plain {@code ExceptionCheck} afterwards, so a listener that throws on
-     * it aborts the decode: the {@code emit_warning} stub stashes the exception and returns an error,
-     * the library unwinds, and {@code load} surfaces it as the cause of an {@code IOException} (it is
-     * unchecked, so {@code load} wraps it). The decode never reaches the end of the image.
+     * the JNI source manager with a plain {@code ExceptionCheck} afterwards, so a listener that throws
+     * on it aborts the decode: the source manager carries the exception out of libjpeg, and
+     * {@code load} surfaces it as the cause of an {@code IOException} (it is unchecked, so {@code load}
+     * wraps it). The decode never reaches the end of the image.
      */
     @Test
     void aListenerThrowingOnTheNullWarningAbortsTheDecode() {
@@ -169,9 +280,9 @@ public class JpegWarningOrderTest {
     /**
      * A libjpeg-formatted warning - "Corrupt JPEG data: premature end of data segment", which follows
      * the {@code null} one on the truncated file - went through the JNI glue's
-     * {@code checkAndClearException}, which cleared and dropped whatever the listener threw. The stub
-     * swallows the same way, and the library ignores its return value there, so the decode carries on
-     * to 100% as if the listener had returned normally. The asymmetry is the shipped behaviour:
+     * {@code checkAndClearException}, which cleared and dropped whatever the listener threw.
+     * {@code IioDecoder.outputMessage} swallows the same way, so the decode carries on to 100% as if
+     * the listener had returned normally. The asymmetry is the shipped behaviour:
      * pinned, not fixed.
      */
     @Test
@@ -205,7 +316,7 @@ public class JpegWarningOrderTest {
             if (!"ok".equals(goldens.get("decode." + member.getKey() + ".full.outcome"))) {
                 continue; // Captured as a failure; the failure is asserted by JpegDecodeParityTest.
             }
-            List<Float> progress = record(member.getValue()).progress();
+            List<Float> progress = record(member.getValue(), JpegTestSupport.FULL).progress();
             assertFalse(progress.isEmpty(),
                     () -> member.getKey() + ": a successful decode reported no progress at all");
             assertEquals(0.0f, progress.get(0).floatValue(),
@@ -228,7 +339,7 @@ public class JpegWarningOrderTest {
 
     /**
      * Derived invariant: metadata arrives exactly once, before anything else. {@code load} publishes
-     * it before it touches the native decompressor, so a listener can size a buffer from it; a
+     * it before it touches the decoder, so a listener can size a buffer from it; a
      * rewrite that moves the call after {@code startDecompression} would break that without changing
      * a pixel.
      */
@@ -238,7 +349,7 @@ public class JpegWarningOrderTest {
             if (!"ok".equals(goldens.get("decode." + member.getKey() + ".full.outcome"))) {
                 continue;
             }
-            RecordingListener listener = record(member.getValue());
+            RecordingListener listener = record(member.getValue(), JpegTestSupport.FULL);
             List<String> events = listener.events();
             assertEquals(1, listener.metadata().size(),
                     () -> member.getKey() + ": metadata must be delivered exactly once, events were "
@@ -249,11 +360,11 @@ public class JpegWarningOrderTest {
         }
     }
 
-    /** One natural-size decode with a listener attached; failures are the caller's business. */
-    private static RecordingListener record(byte[] jpeg) {
+    /** One decode with a listener attached; failures are the caller's business. */
+    private static RecordingListener record(byte[] jpeg, Variant variant) {
         RecordingListener listener = new RecordingListener();
         try {
-            JpegTestSupport.decode(new ByteArrayInputStream(jpeg), JpegTestSupport.FULL, listener);
+            JpegTestSupport.decode(new ByteArrayInputStream(jpeg), variant, listener);
         } catch (Throwable expected) {
             // Some corpus members are captured as failures; this method records what arrived first.
         }

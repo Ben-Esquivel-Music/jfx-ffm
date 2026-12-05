@@ -44,22 +44,21 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Pins the loader's lifecycle: what may be called twice, what must fail, and where the failure is
  * raised.
  * <p>
- * The native decompressor is an opaque handle held in a single field, freed by
- * {@code JPEGNative.dispose} and reset to {@code NULL}, and {@code load} disposes in its own
- * {@code finally} whether it succeeded or not. Everything below follows from that, and none of it is
- * enforced by the type system, so a rewrite can get every pixel right and still free the wrong thing
- * twice.
+ * The decoder is held in a single field, released by {@code IioDecoder.dispose} and reset to
+ * {@code null}, and {@code load} disposes in its own {@code finally} whether it succeeded or not.
+ * Everything below follows from that, and none of it is enforced by the type system, so a rewrite
+ * can get every pixel right and still release the wrong thing twice.
  *
  * <h2>A second {@code load}</h2>
  * Calling {@code load} a second time, and calling {@code load} after {@code dispose}, are the same
  * case: a loader is spent as soon as {@code load} returns - successfully or not - because its
- * {@code finally} disposed the decoder and nulled the handle. Under JNI that case was a native null
+ * {@code finally} disposed the decoder and nulled the field. Under JNI that case was a native null
  * dereference: {@code startDecompression} cast the zeroed {@code long} to a pointer and read through
  * it without a check, a segmentation fault that took the surefire fork with it, so those two tests
- * could not be written here and were only described. The {@code iio_*} ABI checks the handle first
- * and reports {@code IOException("Invalid JPEG decoder handle")} instead. That is a defined outcome,
- * it is testable in-process, and it is pinned below: a spent loader is still not reusable, only the
- * way it says so changed - a crash became an exception, which no caller could have depended on.
+ * could not be written here and were only described. {@code load} checks the field first and reports
+ * {@code IOException("Invalid JPEG decoder handle")} instead. That is a defined outcome, it is
+ * testable in-process, and it is pinned below: a spent loader is still not reusable, only the way it
+ * says so changed - a crash became an exception, which no caller could have depended on.
  */
 public class JpegLifecycleTest {
 
@@ -68,14 +67,13 @@ public class JpegLifecycleTest {
 
     @BeforeAll
     static void createFixture() {
-        JpegNatives.require();
         fixture = JpegTestSupport.writeJpeg(JpegTestSupport.rgbPattern(64, 48),
                 JpegTestSupport.QUALITY, false);
     }
 
     /**
-     * {@code dispose} on a loader that has never decoded frees the native decompressor that the
-     * constructor allocated. This is the path {@code ImageStorage} takes whenever a caller loads
+     * {@code dispose} on a loader that has never decoded releases the decoder that the constructor
+     * created. This is the path {@code ImageStorage} takes whenever a caller loads
      * metadata and then abandons the image.
      */
     @Test
@@ -87,8 +85,8 @@ public class JpegLifecycleTest {
     /**
      * {@code dispose} is idempotent. It has to be: {@code load} already disposed the loader, and
      * every caller in the codebase disposes again in its own {@code finally}. The guard is the
-     * {@code isDisposed} flag plus the zeroed pointer, and dropping either one turns this into a
-     * double free.
+     * {@code isDisposed} flag plus the nulled decoder field, and dropping either one turns this into
+     * a double release.
      */
     @Test
     void disposeIsIdempotent() throws IOException {
@@ -112,11 +110,10 @@ public class JpegLifecycleTest {
     }
 
     /**
-     * A second {@code load} on a loader that has already decoded is refused by the handle check of
-     * the {@code iio_*} ABI: {@code load}'s {@code finally} disposed the decoder and nulled the
-     * handle, and {@code iio_start_decompression} reports a {@code NULL} handle as an
-     * {@code IOException} rather than dereferencing it as the JNI code did. The loader stays
-     * disposable afterwards.
+     * A second {@code load} on a loader that has already decoded is refused by the decoder check of
+     * {@code load}: its {@code finally} disposed the decoder and nulled the field, and {@code load}
+     * reports a {@code null} decoder as an {@code IOException} rather than dereferencing it as the JNI
+     * code did. The loader stays disposable afterwards.
      */
     @Test
     void aSecondLoadIsRefusedWithAnInvalidDecoderHandle() throws IOException {
@@ -145,7 +142,7 @@ public class JpegLifecycleTest {
 
     /**
      * Asking for an image index other than 0 returns null, and does so before the loader is locked
-     * or the native decompressor is touched - so the loader is still usable and still has to be
+     * or the decoder is touched - so the loader is still usable and still has to be
      * disposed. JPEG holds one image per stream; this is how a caller finds that out.
      */
     @Test
@@ -166,13 +163,13 @@ public class JpegLifecycleTest {
      * own lock, and the {@code IllegalStateException} escapes the outer {@code load} unchanged.
      * <p>
      * This is the one form of "load called twice" that can be tested in-process, and it is the
-     * interesting one: the metadata callback is delivered from Java, before any native call, so the
-     * lock rejects the second entry before the pointer is touched. It also shows the flaw in the
-     * lock's placement - {@code accessLock.lock()} sits outside the {@code try}, so this exception
-     * skips the {@code finally}, and the loader is left locked for ever. {@code dispose} tests
-     * {@code isLocked} first, so this loader can never be freed and its native decompressor leaks
-     * for the life of the JVM. That is the current behaviour; it is pinned, not fixed, and it is
-     * another reason the ownership rules should be settled as part of the migration.
+     * interesting one: the metadata callback is delivered by the loader itself, before the decoder
+     * starts, so the lock rejects the second entry before the decoder is touched. It also shows the
+     * flaw in the lock's placement - {@code accessLock.lock()} sits outside the {@code try}, so this
+     * exception skips the {@code finally}, and the loader is left locked for ever. {@code dispose}
+     * tests {@code isLocked} first, so this loader can never be disposed and its decoder is never
+     * released; it goes only when the loader itself becomes unreachable. That is the current
+     * behaviour; it is pinned, not fixed.
      */
     @Test
     void aRecursiveLoadFromTheMetadataCallbackIsRejected() throws IOException {
@@ -187,16 +184,13 @@ public class JpegLifecycleTest {
 
     /**
      * Re-entering {@code load} from the progress callback is rejected too, but it comes back
-     * wrapped: the progress callback runs from an upcall inside {@code iio_decompress}, so the stub
-     * catches the {@code IllegalStateException} and stashes it in the loader's pending slot, the
-     * library unwinds through libjpeg's {@code error_exit} and {@code longjmp} to the {@code setjmp}
-     * of that same downcall and reports {@code IIO_ERR_PENDING}, {@code JPEGNative} rethrows the
-     * stashed exception, and {@code load}'s {@code catch (Throwable t) -> new IOException(t)} wraps
-     * it on the way out.
+     * wrapped: the progress callback runs from inside {@code IioDecoder.decompress}, which carries the
+     * {@code IllegalStateException} out of libjpeg unchanged and rethrows it, and {@code load}'s
+     * {@code catch (Throwable t) -> new IOException(t)} wraps it on the way out.
      * <p>
-     * This is the most valuable assertion in this class for the migration. It is the only place a
-     * test can observe what happens when Java code called from inside libjpeg's {@code setjmp} scope
-     * throws: the exception must survive, must not be replaced by a generic JPEG error, and the
+     * This is the most valuable assertion in this class. It is the only place a test can observe
+     * what happens when a listener called from inside the running decoder throws an unchecked
+     * exception: the exception must survive, must not be replaced by a generic JPEG error, and the
      * loader must still be unlocked and disposed on the way out - which the next two assertions
      * check by disposing again and by decoding a fresh loader afterwards.
      */
@@ -207,7 +201,7 @@ public class JpegLifecycleTest {
 
         IOException thrown = assertThrows(IOException.class,
                 () -> loader.load(0, 0, 0, true, true, 1, 1),
-                "an exception thrown inside a native callback must not be swallowed");
+                "an exception thrown inside a decoder callback must not be swallowed");
         IllegalStateException cause = assertInstanceOf(IllegalStateException.class, thrown.getCause(),
                 () -> "load must carry the listener's own exception as the cause, but the cause was "
                         + thrown.getCause());
@@ -221,7 +215,7 @@ public class JpegLifecycleTest {
 
     /**
      * Calls {@code load} again from a callback, once. {@code fromMetadata} chooses which callback -
-     * before the native decompressor is touched, or from inside it.
+     * before the decoder is touched, or from inside it.
      */
     private static final class ReentrantListener implements ImageLoadListener {
 
@@ -257,7 +251,7 @@ public class JpegLifecycleTest {
             reentered = true;
             try {
                 // The same loader on purpose: two loaders would be independent, each with its own
-                // native decompressor, and the lock exists to stop one loader being driven twice.
+                // decoder, and the lock exists to stop one loader being driven twice.
                 loader.load(0, 0, 0, true, true, 1, 1);
             } catch (IOException e) {
                 // The recursive call is expected to be refused by the lock, which throws
